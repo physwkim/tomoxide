@@ -347,6 +347,23 @@ pub enum StripeMethod {
     },
 }
 
+/// Radial lens distortion of the detector as discorpy's backward model: the
+/// source of an undistorted pixel at radius `r` from the centre lies at
+/// `r · Σ factors[i]·rⁱ`. The numbers are those of a discorpy coefficient
+/// file, in pixels of the uncropped detector.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DistortionModel {
+    /// Centre of distortion, column.
+    pub xcenter: f64,
+    /// Centre of distortion, row.
+    pub ycenter: f64,
+    /// Polynomial coefficients of the backward model.
+    pub factors: Vec<f64>,
+    /// Pixels dropped from every side of the corrected projection (Savu's
+    /// `crop_edges`), where the correction has no source data.
+    pub crop_edges: usize,
+}
+
 /// Phase-retrieval method.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum PhaseMethod {

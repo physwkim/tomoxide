@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod alignment;
+pub mod distortion;
 mod fft;
 pub mod filters;
 pub mod hardening;
@@ -27,7 +28,8 @@ mod wavelet;
 pub use alignment::{blur_edges, scale};
 pub use morph::{downsample, pad, sino_360_to_180, upsample, PadMode, Rotation};
 pub use normalize::{
-    minus_log, normalize, normalize_bg, normalize_dataset, normalize_nf, normalize_roi, Averaging,
+    flat_field, minus_log, normalize, normalize_bg, normalize_dataset, normalize_nf, normalize_roi,
+    Averaging,
 };
 pub use phase::retrieve_phase;
 pub use stripe::remove_stripe;

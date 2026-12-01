@@ -109,6 +109,10 @@ enum Command {
         /// Ignore the ring estimate's misalignment flag and refine anyway.
         #[arg(long)]
         force: bool,
+        /// discorpy coefficient file (.txt/.json): correct the detector's lens
+        /// distortion before aligning. Needs the `distortion` feature.
+        #[arg(long)]
+        distortion_file: Option<PathBuf>,
     },
     /// Full in-memory reconstruction.
     Recon {
@@ -223,6 +227,21 @@ struct CommonRecon {
     /// recon using the physics flags below.
     #[arg(long)]
     retrieve_phase: Option<String>,
+    /// discorpy coefficient file (.txt/.json) of the detector's lens
+    /// distortion; the flat-fielded projections are corrected with it as they
+    /// are read. Needs a build with the `distortion` feature.
+    #[arg(long)]
+    distortion_file: Option<String>,
+    /// Centre of distortion `FROM_LEFT,FROM_TOP` in pixels, with
+    /// `--distortion_coeffs` in place of a file.
+    #[arg(long)]
+    distortion_center: Option<String>,
+    /// Comma-separated polynomial coefficients of the backward model.
+    #[arg(long)]
+    distortion_coeffs: Option<String>,
+    /// Pixels cropped from every side of the corrected projections.
+    #[arg(long)]
+    distortion_crop_edges: Option<usize>,
     /// Iterations for iterative algorithms (sirt/mlem/osem/… ). Ignored by the
     /// analytic methods. In a chain this is the default per stage; a stage's
     /// own `name:iters` suffix (see `--algorithm`) overrides it.
@@ -367,6 +386,21 @@ struct ReconPlan {
     prep: PrepOptions,
     stripe_str: String,
     phase_str: String,
+    distortion: Option<tomoxide::params::DistortionModel>,
+}
+
+impl ReconPlan {
+    /// The dataset reader, lens distortion corrected if the plan has a model.
+    fn open(&self, file: &Path) -> tomoxide::Result<Box<dyn tomoxide::io::DatasetReader>> {
+        tomoxide::prep::distortion::open(&file.to_string_lossy(), self.distortion.as_ref())
+    }
+}
+
+/// Parse a comma-separated `f64` list.
+fn parse_f64_list(s: &str) -> anyhow::Result<Vec<f64>> {
+    s.split(',')
+        .map(|v| v.trim().parse::<f64>().with_context(|| format!("`{v}`")))
+        .collect()
 }
 
 /// Parse a comma-separated `f32` list (empty string ⇒ empty vector).
@@ -470,6 +504,20 @@ fn resolve(c: &CommonRecon) -> anyhow::Result<(ReconPlan, Config)> {
     set(&mut cfg.ext_pad, c.ext_pad);
     set(&mut cfg.remove_stripe_method, c.remove_stripe.clone());
     set(&mut cfg.retrieve_phase_method, c.retrieve_phase.clone());
+    if c.distortion_file.is_some() {
+        cfg.distortion_file = c.distortion_file.clone();
+    }
+    if let Some(center) = &c.distortion_center {
+        let center = parse_f64_list(center).context("--distortion_center")?;
+        let center: [f64; 2] = center
+            .try_into()
+            .map_err(|_| anyhow!("--distortion_center takes FROM_LEFT,FROM_TOP"))?;
+        cfg.distortion_center = Some(center);
+    }
+    if let Some(coeffs) = &c.distortion_coeffs {
+        cfg.distortion_coeffs = parse_f64_list(coeffs).context("--distortion_coeffs")?;
+    }
+    set(&mut cfg.distortion_crop_edges, c.distortion_crop_edges);
     set(&mut cfg.fw_sigma, c.fw_sigma);
     set(&mut cfg.fw_level, c.fw_level);
     set(&mut cfg.ti_nblock, c.ti_nblock);
@@ -527,6 +575,7 @@ fn resolve(c: &CommonRecon) -> anyhow::Result<(ReconPlan, Config)> {
             prep,
             stripe_str,
             phase_str,
+            distortion: cfg.distortion()?,
         },
         cfg,
     ))
@@ -668,6 +717,7 @@ fn run_align(
     tilt_step: f32,
     focus_z: Option<(usize, usize)>,
     force: bool,
+    distortion: Option<&tomoxide::params::DistortionModel>,
 ) -> anyhow::Result<()> {
     use tomoxide::align::{grid, PreppedStack};
     use tomoxide::recon::center::SampleBand;
@@ -686,7 +736,9 @@ fn run_align(
     // `--slice`), so unlike before it is meaningful without a tilt scan.
 
     let engine = Engine::new(backend_kind)?;
-    let st = PreppedStack::load(engine.backend(), file)?;
+    let mut reader = tomoxide::prep::distortion::open(&file.to_string_lossy(), distortion)?;
+    let st = PreppedStack::from_reader(engine.backend(), file, reader.as_mut())?;
+    drop(reader);
 
     // --- step 1: the rings. One pass, and the acquisition check. ---
     let ring = st.rings(engine.backend(), ring_step)?;
@@ -922,7 +974,12 @@ fn main() -> anyhow::Result<()> {
             tilt_step,
             focus_z,
             force,
+            distortion_file,
         } => {
+            let distortion = distortion_file
+                .as_deref()
+                .map(tomoxide::prep::distortion::load_model)
+                .transpose()?;
             run_align(
                 &file,
                 backend_kind,
@@ -937,6 +994,7 @@ fn main() -> anyhow::Result<()> {
                 tilt_step,
                 focus_z,
                 force,
+                distortion.as_ref(),
             )?;
         }
         Command::Recon {
@@ -978,7 +1036,7 @@ fn main() -> anyhow::Result<()> {
             // detector rows into every output voxel), and so is a prep that is
             // not `row_separable` (phase retrieval couples each projection's rows).
             if plan.chain.len() > 1 {
-                let mut reader = tomoxide::io::open_dxchange(&file.to_string_lossy())?;
+                let mut reader = plan.open(&file)?;
                 let mut geom = geometry_from_reader(reader.as_mut(), plan.center)?;
                 let (z0, z1, banded) =
                     row_band(start_row, end_row, geom.detector.height, lamino_angle)?;
@@ -1011,7 +1069,7 @@ fn main() -> anyhow::Result<()> {
                 // Resolve the streaming chunk: explicit `--chunk` wins, else the
                 // tuned value cached by `tune_chunk` for this file/algorithm/GPU,
                 // else the safe default.
-                let mut probe = tomoxide::io::open_dxchange(&file.to_string_lossy())?;
+                let mut probe = plan.open(&file)?;
                 let (nproj, nz, nx, _nflat, _ndark) = probe.read_sizes()?;
                 drop(probe);
                 let (chunk, source) =
@@ -1067,6 +1125,7 @@ fn main() -> anyhow::Result<()> {
                         start_row,
                         end_row,
                         plan.prep,
+                        plan.distortion.clone(),
                         common.progress_json,
                         &engine,
                     )?;
@@ -1074,7 +1133,7 @@ fn main() -> anyhow::Result<()> {
             } else {
                 // Whole-volume path (CPU/wgpu, chunking-hostile GPU methods,
                 // laminography, or phase retrieval).
-                let mut reader = tomoxide::io::open_dxchange(&file.to_string_lossy())?;
+                let mut reader = plan.open(&file)?;
                 let mut geom = geometry_from_reader(reader.as_mut(), plan.center)?;
                 let (z0, z1, banded) =
                     row_band(start_row, end_row, geom.detector.height, lamino_angle)?;
@@ -1190,6 +1249,7 @@ fn main() -> anyhow::Result<()> {
                 None,
                 None,
                 plan.prep,
+                plan.distortion.clone(),
                 common.progress_json,
                 &engine,
             )?;
@@ -1299,13 +1359,14 @@ fn run_pipelined(
     start_row: Option<usize>,
     end_row: Option<usize>,
     prep: PrepOptions,
+    distortion: Option<tomoxide::params::DistortionModel>,
     progress_json: bool,
     engine: &Engine,
 ) -> anyhow::Result<()> {
     let path = file.to_string_lossy().into_owned();
     // Probe geometry from a short-lived reader open (metadata only); the pipeline
     // builds its own reader on the reader thread.
-    let mut probe = tomoxide::io::open_dxchange(&path)?;
+    let mut probe = tomoxide::prep::distortion::open(&path, distortion.as_ref())?;
     let geom = geometry_from_reader(probe.as_mut(), center)?;
     drop(probe);
     let read_path = path;
@@ -1317,7 +1378,7 @@ fn run_pipelined(
     tomoxide::ReconSteps::new(chunk).run_streaming_pipelined_range(
         z_start,
         z_end,
-        move || tomoxide::io::open_dxchange(&read_path),
+        move || tomoxide::prep::distortion::open(&read_path, distortion.as_ref()),
         move || {
             tomoxide::io::create_writer(&write_path, save_format)
                 .map(|w| maybe_progress(w, progress_json))
@@ -1489,6 +1550,17 @@ fn run_sharded_subprocesses(
                     .arg("--vo_fit_sigma_y")
                     .arg(sigma.1.to_string());
             }
+        }
+        // The resolved model, so a child reads no coefficient file.
+        if let Some(model) = &plan.distortion {
+            let list = |v: &[f64]| v.iter().map(f64::to_string).collect::<Vec<_>>().join(",");
+            cmd.arg(format!(
+                "--distortion_center={}",
+                list(&[model.xcenter, model.ycenter])
+            ))
+            .arg(format!("--distortion_coeffs={}", list(&model.factors)))
+            .arg("--distortion_crop_edges")
+            .arg(model.crop_edges.to_string());
         }
         // Likewise only the selected phase method's physics.
         let physics = |cmd: &mut std::process::Command, px: f32, dist: f32, energy: f32| {

@@ -50,6 +50,9 @@ xraylib = "0.1"
 # newer toolchain. `default-features = false` drops its `image`-crate
 # conversion helpers (tomoxide builds `GrayImage` buffers directly). ---
 lowe-sift = { version = "0.2.1", default-features = false }
+# Lens-distortion correction (a port of discorpy), only with `distortion`. Its
+# `io` feature reads discorpy's coefficient files.
+orthoscopic = "0.1"
 
 # --- numerics ---
 ndarray = "0.16"

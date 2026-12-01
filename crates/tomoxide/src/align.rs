@@ -53,6 +53,16 @@ impl PreppedStack {
     /// Read the DXchange file at `path` and prep it (flat/dark, minus-log).
     pub fn load(backend: &dyn Backend, path: &Path) -> Result<Self> {
         let mut reader = crate::io::open_dxchange(&path.to_string_lossy())?;
+        Self::from_reader(backend, path, reader.as_mut())
+    }
+
+    /// [`Self::load`] through `reader`, the open view of `path` (e.g. the
+    /// distortion-corrected one of [`crate::prep::distortion::open`]).
+    pub fn from_reader(
+        backend: &dyn Backend,
+        path: &Path,
+        reader: &mut dyn crate::io::DatasetReader,
+    ) -> Result<Self> {
         let theta = reader.read_theta()?;
         let mut ds = reader.read_all()?;
         crate::prep::normalize_dataset(&mut ds, backend)?;
