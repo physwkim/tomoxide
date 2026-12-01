@@ -42,8 +42,8 @@ Two ways to supply them:
 
 ## Gencode arches
 
-Set `TOMOXIDE_CUDA_ARCH` (default `75;80;86;89;90`) to the compute
-capabilities you target, e.g. `export TOMOXIDE_CUDA_ARCH=86`.
+Set `TOMOXIDE_CUDA_ARCH` (default `75;80;86;89;90;120`, less any your toolkit
+cannot target) to the compute capabilities you target, e.g. `export TOMOXIDE_CUDA_ARCH=86`.
 
 ## Provenance / licence
 

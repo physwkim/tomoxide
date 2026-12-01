@@ -16,7 +16,7 @@
 //! CLI.
 
 use crate::error::{Error, Result};
-use crate::params::{Algorithm, PhaseMethod, ReconParams, StripeMethod};
+use crate::params::{Algorithm, DistortionModel, PhaseMethod, ReconParams, StripeMethod};
 use crate::pipeline::PrepOptions;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -44,6 +44,19 @@ pub struct Config {
     pub remove_stripe_method: String,
     /// Phase-retrieval method: `none` | `paganin` | `Gpaganin` | `farago`.
     pub retrieve_phase_method: String,
+    /// discorpy coefficient file (`.txt` or `.json`) of the detector's lens
+    /// distortion; the flat-fielded projections are corrected with it as they
+    /// are read. `None` ⇒ `distortion_center` / `distortion_coeffs`. Needs the
+    /// `distortion` feature.
+    pub distortion_file: Option<String>,
+    /// Centre of distortion `[from_left, from_top]` in pixels, used with
+    /// `distortion_coeffs` when no file is given.
+    pub distortion_center: Option<[f64; 2]>,
+    /// Polynomial coefficients of the backward model; empty ⇒ no correction
+    /// unless a file is given.
+    pub distortion_coeffs: Vec<f64>,
+    /// Pixels cropped from every side of the corrected projections.
+    pub distortion_crop_edges: usize,
     /// Iterations for iterative algorithms.
     pub num_iter: usize,
     /// Lateral support extension for truncated projections (iterative methods):
@@ -145,6 +158,10 @@ impl Default for Config {
             lamino_angle: None,
             remove_stripe_method: "none".into(),
             retrieve_phase_method: "none".into(),
+            distortion_file: None,
+            distortion_center: None,
+            distortion_coeffs: Vec::new(),
+            distortion_crop_edges: 0,
             num_iter: 1,
             ext_pad: false,
             reg_par: Vec::new(),
@@ -335,11 +352,59 @@ impl Config {
             phase: self.phase_method()?,
         })
     }
+
+    /// The lens-distortion model this config names, if any: the coefficient
+    /// file, else the inline centre and coefficients (Savu's precedence).
+    pub fn distortion(&self) -> Result<Option<DistortionModel>> {
+        let model = match self.distortion_file.as_deref() {
+            Some(file) if !file.is_empty() => crate::prep::distortion::load_model(Path::new(file))?,
+            _ if self.distortion_coeffs.is_empty() => return Ok(None),
+            _ => {
+                let [xcenter, ycenter] = self.distortion_center.ok_or_else(|| {
+                    Error::InvalidParam("distortion_coeffs needs distortion_center".into())
+                })?;
+                DistortionModel {
+                    xcenter,
+                    ycenter,
+                    factors: self.distortion_coeffs.clone(),
+                    crop_edges: 0,
+                }
+            }
+        };
+        Ok(Some(DistortionModel {
+            crop_edges: self.distortion_crop_edges,
+            ..model
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No model without coefficients; inline coefficients need a centre and
+    /// carry the crop.
+    #[test]
+    fn distortion_resolves_the_inline_model() {
+        let mut c = Config::default();
+        assert_eq!(c.distortion().unwrap(), None);
+        c.distortion_coeffs = vec![1.0, -2.0e-3];
+        assert!(c.distortion().is_err());
+        c.distortion_center = Some([30.0, 2.5]);
+        c.distortion_crop_edges = 4;
+        assert_eq!(
+            c.distortion().unwrap(),
+            Some(DistortionModel {
+                xcenter: 30.0,
+                ycenter: 2.5,
+                factors: vec![1.0, -2.0e-3],
+                crop_edges: 4,
+            })
+        );
+        // A named file wins over the inline model.
+        c.distortion_file = Some("/nonexistent/coef.txt".into());
+        assert!(c.distortion().is_err());
+    }
 
     /// Every `remove_stripe_method` spelling maps to its variant with this
     /// config's parameters (the Vo 2018 single-method variants included), and

@@ -109,6 +109,15 @@ pub struct TuneView {
     /// Phase-retrieval method (Config spelling: `none`/`paganin`/`Gpaganin`/
     /// `farago`). Previews read a row band sized by the kernel support.
     pub phase: String,
+    /// discorpy coefficient file of the detector's lens distortion (empty ⇒
+    /// the inline centre/coefficients a recipe carried, or none).
+    pub distortion_file: String,
+    pub distortion_crop_edges: usize,
+    /// A recipe's inline model, kept so that saving does not drop it.
+    distortion_center: Option<[f64; 2]>,
+    distortion_coeffs: Vec<f64>,
+    /// The fields above changed and the worker has not been told yet.
+    distortion_pending: bool,
     pub pixel_size: f32,
     pub propagation_distance: f32,
     pub energy: f32,
@@ -198,6 +207,11 @@ impl TuneView {
             vo_fit_sigma_y: 20.0,
             // Physics defaults = Config::default() (the CLI template).
             phase: "none".into(),
+            distortion_file: String::new(),
+            distortion_crop_edges: 0,
+            distortion_center: None,
+            distortion_coeffs: Vec::new(),
+            distortion_pending: false,
             pixel_size: 1e-4,
             propagation_distance: 50.0,
             energy: 30.0,
@@ -543,6 +557,10 @@ impl TuneView {
         cfg.vo_fit_sigma_x = self.vo_fit_sigma_x;
         cfg.vo_fit_sigma_y = self.vo_fit_sigma_y;
         cfg.retrieve_phase_method = self.phase.clone();
+        cfg.distortion_file = Some(self.distortion_file.clone()).filter(|f| !f.is_empty());
+        cfg.distortion_center = self.distortion_center;
+        cfg.distortion_coeffs = self.distortion_coeffs.clone();
+        cfg.distortion_crop_edges = self.distortion_crop_edges;
         cfg.pixel_size = self.pixel_size as f64;
         cfg.propagation_distance = self.propagation_distance as f64;
         cfg.energy = self.energy as f64;
@@ -593,6 +611,11 @@ impl TuneView {
         self.vo_fit_sigma_x = cfg.vo_fit_sigma_x;
         self.vo_fit_sigma_y = cfg.vo_fit_sigma_y;
         self.phase = cfg.retrieve_phase_method.clone();
+        self.distortion_file = cfg.distortion_file.clone().unwrap_or_default();
+        self.distortion_center = cfg.distortion_center;
+        self.distortion_coeffs = cfg.distortion_coeffs.clone();
+        self.distortion_crop_edges = cfg.distortion_crop_edges;
+        self.distortion_pending = true;
         self.pixel_size = cfg.pixel_size as f32;
         self.propagation_distance = cfg.propagation_distance as f32;
         self.energy = cfg.energy as f32;
@@ -811,6 +834,38 @@ impl TuneView {
                 }
                 self.dirty |= changed;
             });
+        egui::CollapsingHeader::new("Lens distortion")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("coefficient file");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.distortion_file)
+                            .hint_text("discorpy .txt / .json")
+                            .desired_width(180.0),
+                    );
+                });
+                drag_usize(ui, "crop_edges", &mut self.distortion_crop_edges);
+                // Applied on demand: the previews and every other view of the
+                // dataset re-read through the correction.
+                if ui.button("Apply").clicked() {
+                    self.distortion_pending = true;
+                }
+            });
+    }
+
+    /// Hand the worker the panel's distortion model when it changed.
+    fn sync_distortion(&mut self, jobs: &Sender<Job>, log: &mut Vec<String>) {
+        if !std::mem::take(&mut self.distortion_pending) {
+            return;
+        }
+        match self.prep_config().distortion() {
+            Ok(model) => {
+                let _ = jobs.send(Job::SetDistortion(model));
+                self.dirty = true;
+            }
+            Err(e) => log.push(format!("FAILED lens distortion: {e}")),
+        }
     }
 
     pub fn ui(
@@ -820,6 +875,7 @@ impl TuneView {
         meta: Option<&Arc<DatasetMeta>>,
         log: &mut Vec<String>,
     ) {
+        self.sync_distortion(jobs, log);
         let Some(meta) = meta.cloned() else {
             ui.label("Open a dataset in Data mode first.");
             return;

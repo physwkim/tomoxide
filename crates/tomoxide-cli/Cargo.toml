@@ -12,6 +12,7 @@ description = "tomoxide command-line interface"
 default = []
 cuda = ["tomoxide/cuda"]
 gpu-wgpu = ["tomoxide/gpu-wgpu"]
+distortion = ["tomoxide/distortion"]
 
 [[bin]]
 name = "tomoxide"

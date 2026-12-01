@@ -66,10 +66,17 @@ pub fn minus_log(data: &mut Tomo<f32>, backend: &dyn Backend) -> Result<()> {
 /// is near zero (air) while leaving the sample recognisable, i.e. it corrupts
 /// quietly. Call [`minus_log`] only on data that never went through here.
 pub fn normalize_dataset(ds: &mut Dataset<f32>, backend: &dyn Backend) -> Result<()> {
+    flat_field(ds, backend)?;
+    minus_log(&mut ds.data, backend)
+}
+
+/// The flat/dark step of [`normalize_dataset`] alone; a no-op when either is
+/// absent.
+pub fn flat_field(ds: &mut Dataset<f32>, backend: &dyn Backend) -> Result<()> {
     if let (Some(flat), Some(dark)) = (&ds.flat, &ds.dark) {
         normalize(&mut ds.data, flat, dark, backend)?;
     }
-    minus_log(&mut ds.data, backend)
+    Ok(())
 }
 
 /// Background (air-region) normalization — a direct port of tomopy
