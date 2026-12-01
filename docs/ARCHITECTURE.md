@@ -216,7 +216,7 @@ opaque handles. `build.rs`:
 1. runs only if `cfg!(feature = "cuda")` (guarded by `CARGO_FEATURE_CUDA`);
 2. resolves the kernel dir from `$TOMOXIDE_CUDA_KERNELS` (default `./cuda`);
 3. shells out to `nvcc` to compile `cfunc_*.cu` + `shim.cpp` into a static lib
-   for the gencode arches in `$TOMOXIDE_CUDA_ARCH` (default `75;80;86;89;90`);
+   for the gencode arches in `$TOMOXIDE_CUDA_ARCH` (default `75;80;86;89;90;120`);
 4. emits `cargo:rustc-link-lib=cudart`, `cufft`, and the shim archive.
 
 Without the feature, `build.rs` is a no-op and `CudaBackend::new()` returns

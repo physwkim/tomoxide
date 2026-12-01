@@ -6,7 +6,8 @@
 //!
 //! When `cuda` is enabled it compiles tomocupy's `cfunc_*.cu` kernels plus the
 //! C-ABI `shim.cpp` into a static library via `nvcc`, for the gencode arches in
-//! `$TOMOXIDE_CUDA_ARCH` (default `75;80;86;89;90`). Kernel sources are taken
+//! `$TOMOXIDE_CUDA_ARCH` (default `75;80;86;89;90;120`, less what the
+//! toolkit cannot target). Kernel sources are taken
 //! from `$TOMOXIDE_CUDA_KERNELS` (default: the vendored `cuda/` dir).
 
 use std::env;
@@ -33,7 +34,7 @@ fn main() {
     let kernel_dir = env::var("TOMOXIDE_CUDA_KERNELS")
         .map(PathBuf::from)
         .unwrap_or_else(|_| manifest_dir.join("cuda"));
-    let arches = env::var("TOMOXIDE_CUDA_ARCH").unwrap_or_else(|_| "75;80;86;89;90".into());
+    let arches = env::var("TOMOXIDE_CUDA_ARCH").unwrap_or_else(|_| default_arches());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
     println!("cargo:rerun-if-changed=build.rs");
@@ -138,4 +139,24 @@ fn cuda_lib_dir() -> Option<PathBuf> {
     }
     let default = PathBuf::from("/usr/local/cuda/lib64");
     default.exists().then_some(default)
+}
+
+/// Turing to Blackwell, without the arches this `nvcc` cannot generate: a GPU
+/// with no kernel image fails every call (CUDA error 209), and a toolkit asked
+/// for an arch it does not know fails the build.
+fn default_arches() -> String {
+    const WANTED: [&str; 6] = ["75", "80", "86", "89", "90", "120"];
+    let known = Command::new("nvcc")
+        .arg("--list-gpu-code")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let supported = |arch: &str| match &known {
+        Some(list) => list.lines().any(|l| l.trim() == format!("sm_{arch}")),
+        // A toolkit too old to list its targets predates Blackwell.
+        None => arch != "120",
+    };
+    let arches: Vec<&str> = WANTED.into_iter().filter(|a| supported(a)).collect();
+    arches.join(";")
 }
