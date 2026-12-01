@@ -1,0 +1,4 @@
+xcenter = 30.0
+ycenter = 2.5
+factor0 = 1.0
+factor1 = -8.0e-3

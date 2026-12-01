@@ -15,15 +15,10 @@ fn out_base(out: &str) -> String {
 }
 
 /// A discorpy text file whose model moves the fixture's rows by up to a pixel.
-fn coefficients() -> String {
-    let path = out_base("distortion_coef.txt");
-    std::fs::write(
-        &path,
-        "xcenter = 30.0\nycenter = 2.5\nfactor0 = 1.0\nfactor1 = -8.0e-3\n",
-    )
-    .unwrap();
-    path
-}
+const COEFFICIENTS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../tomoxide/tests/fixtures/distortion_coef.txt"
+);
 
 const FILE_MODEL: &[&str] = &["--distortion_file"];
 const INLINE_MODEL: &[&str] = &[
@@ -39,7 +34,7 @@ fn fbp(subcommand: &str, out: &str, extra: &[&str]) -> Output {
     for arg in extra {
         cmd.arg(arg);
         if *arg == "--distortion_file" {
-            cmd.arg(coefficients());
+            cmd.arg(COEFFICIENTS);
         }
     }
     cmd.output().unwrap()
