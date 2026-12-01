@@ -182,7 +182,8 @@ model of a [discorpy](https://github.com/DiamondLightSource/discorpy) coefficien
 (linear interpolation, as Savu's `DistortionCorrection`), before the minus-log.
 `--distortion_crop_edges <N>` drops N pixels from every side of the corrected
 projections. The correction is part of the read, so `recon`, `recon_steps`, `align`
-(`--distortion_file`) and the GUI all see the same corrected rows.
+(`--distortion_file`) and the GUI all see the same corrected rows. Give `tune_chunk`
+the same flags, so the chunk it caches is the one for the corrected size.
 
 **Preprocessing — phase retrieval** (`--retrieve_phase <M>`). Shared physics flags:
 `--pixel_size 1e-4` (cm) · `--propagation_distance 50` (cm) · `--energy 30` (keV) ·

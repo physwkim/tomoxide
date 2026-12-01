@@ -173,7 +173,66 @@ enum Command {
         /// Reconstruction precision the chunk is tuned for: float32 | float16.
         #[arg(long, default_value = "float32")]
         dtype: String,
+        #[command(flatten)]
+        distortion: DistortionArgs,
     },
+}
+
+/// The lens-distortion model `recon`, `recon_steps` and `tune_chunk` read through.
+#[derive(clap::Args, Debug)]
+#[command(rename_all = "snake_case")]
+struct DistortionArgs {
+    /// discorpy coefficient file (.txt/.json) of the detector's lens
+    /// distortion; the flat-fielded projections are corrected with it as they
+    /// are read. Needs a build with the `distortion` feature.
+    #[arg(long)]
+    distortion_file: Option<String>,
+    /// Centre of distortion `FROM_LEFT,FROM_TOP` in pixels, with
+    /// `--distortion_coeffs` in place of a file.
+    #[arg(long)]
+    distortion_center: Option<String>,
+    /// Comma-separated polynomial coefficients of the backward model.
+    #[arg(long)]
+    distortion_coeffs: Option<String>,
+    /// Pixels cropped from every side of the corrected projections.
+    #[arg(long)]
+    distortion_crop_edges: Option<usize>,
+}
+
+impl DistortionArgs {
+    /// Overrides the config's model with the flags given.
+    fn apply(&self, cfg: &mut Config) -> anyhow::Result<()> {
+        if self.distortion_file.is_some() {
+            cfg.distortion_file = self.distortion_file.clone();
+        }
+        if let Some(center) = &self.distortion_center {
+            let center = parse_f64_list(center).context("--distortion_center")?;
+            let center: [f64; 2] = center
+                .try_into()
+                .map_err(|_| anyhow!("--distortion_center takes FROM_LEFT,FROM_TOP"))?;
+            cfg.distortion_center = Some(center);
+        }
+        if let Some(coeffs) = &self.distortion_coeffs {
+            cfg.distortion_coeffs = parse_f64_list(coeffs).context("--distortion_coeffs")?;
+        }
+        if let Some(crop) = self.distortion_crop_edges {
+            cfg.distortion_crop_edges = crop;
+        }
+        Ok(())
+    }
+
+    /// The flags that hand `model` to a child process, which then reads no
+    /// coefficient file.
+    fn pass(cmd: &mut std::process::Command, model: &tomoxide::params::DistortionModel) {
+        let list = |v: &[f64]| v.iter().map(f64::to_string).collect::<Vec<_>>().join(",");
+        cmd.arg(format!(
+            "--distortion_center={}",
+            list(&[model.xcenter, model.ycenter])
+        ))
+        .arg(format!("--distortion_coeffs={}", list(&model.factors)))
+        .arg("--distortion_crop_edges")
+        .arg(model.crop_edges.to_string());
+    }
 }
 
 /// Reconstruction knobs shared by `recon` and `recon_steps`. Every flag is
@@ -227,21 +286,8 @@ struct CommonRecon {
     /// recon using the physics flags below.
     #[arg(long)]
     retrieve_phase: Option<String>,
-    /// discorpy coefficient file (.txt/.json) of the detector's lens
-    /// distortion; the flat-fielded projections are corrected with it as they
-    /// are read. Needs a build with the `distortion` feature.
-    #[arg(long)]
-    distortion_file: Option<String>,
-    /// Centre of distortion `FROM_LEFT,FROM_TOP` in pixels, with
-    /// `--distortion_coeffs` in place of a file.
-    #[arg(long)]
-    distortion_center: Option<String>,
-    /// Comma-separated polynomial coefficients of the backward model.
-    #[arg(long)]
-    distortion_coeffs: Option<String>,
-    /// Pixels cropped from every side of the corrected projections.
-    #[arg(long)]
-    distortion_crop_edges: Option<usize>,
+    #[command(flatten)]
+    distortion: DistortionArgs,
     /// Iterations for iterative algorithms (sirt/mlem/osem/… ). Ignored by the
     /// analytic methods. In a chain this is the default per stage; a stage's
     /// own `name:iters` suffix (see `--algorithm`) overrides it.
@@ -504,20 +550,7 @@ fn resolve(c: &CommonRecon) -> anyhow::Result<(ReconPlan, Config)> {
     set(&mut cfg.ext_pad, c.ext_pad);
     set(&mut cfg.remove_stripe_method, c.remove_stripe.clone());
     set(&mut cfg.retrieve_phase_method, c.retrieve_phase.clone());
-    if c.distortion_file.is_some() {
-        cfg.distortion_file = c.distortion_file.clone();
-    }
-    if let Some(center) = &c.distortion_center {
-        let center = parse_f64_list(center).context("--distortion_center")?;
-        let center: [f64; 2] = center
-            .try_into()
-            .map_err(|_| anyhow!("--distortion_center takes FROM_LEFT,FROM_TOP"))?;
-        cfg.distortion_center = Some(center);
-    }
-    if let Some(coeffs) = &c.distortion_coeffs {
-        cfg.distortion_coeffs = parse_f64_list(coeffs).context("--distortion_coeffs")?;
-    }
-    set(&mut cfg.distortion_crop_edges, c.distortion_crop_edges);
+    c.distortion.apply(&mut cfg)?;
     set(&mut cfg.fw_sigma, c.fw_sigma);
     set(&mut cfg.fw_level, c.fw_level);
     set(&mut cfg.ti_nblock, c.ti_nblock);
@@ -1260,10 +1293,14 @@ fn main() -> anyhow::Result<()> {
             algorithm,
             center,
             dtype,
+            distortion,
         } => {
             let engine = Engine::new(backend_kind)?;
             let algo: Algorithm = algorithm.parse().map_err(|e| anyhow!("{e}"))?;
             let dtype: Dtype = dtype.parse().map_err(|e| anyhow!("{e}"))?;
+            let mut cfg = Config::default();
+            distortion.apply(&mut cfg)?;
+            let distortion = cfg.distortion()?;
             if !pipelines_well(&engine, algo) {
                 return Err(anyhow!(
                     "tune_chunk applies only to CUDA pipelined algorithms \
@@ -1273,7 +1310,15 @@ fn main() -> anyhow::Result<()> {
                     engine.name()
                 ));
             }
-            tune_chunk(&file, &algorithm, algo, center, dtype, &engine)?;
+            tune_chunk(
+                &file,
+                &algorithm,
+                algo,
+                center,
+                dtype,
+                distortion.as_ref(),
+                &engine,
+            )?;
         }
     }
     Ok(())
@@ -1551,16 +1596,8 @@ fn run_sharded_subprocesses(
                     .arg(sigma.1.to_string());
             }
         }
-        // The resolved model, so a child reads no coefficient file.
         if let Some(model) = &plan.distortion {
-            let list = |v: &[f64]| v.iter().map(f64::to_string).collect::<Vec<_>>().join(",");
-            cmd.arg(format!(
-                "--distortion_center={}",
-                list(&[model.xcenter, model.ycenter])
-            ))
-            .arg(format!("--distortion_coeffs={}", list(&model.factors)))
-            .arg("--distortion_crop_edges")
-            .arg(model.crop_edges.to_string());
+            DistortionArgs::pass(&mut cmd, model);
         }
         // Likewise only the selected phase method's physics.
         let physics = |cmd: &mut std::process::Command, px: f32, dist: f32, energy: f32| {
@@ -1722,6 +1759,7 @@ fn measure_chunk_subprocess(
     algorithm: &str,
     center: Option<f32>,
     dtype: Dtype,
+    distortion: Option<&tomoxide::params::DistortionModel>,
     chunk: usize,
 ) -> anyhow::Result<f64> {
     let mut cmd = std::process::Command::new(exe);
@@ -1737,6 +1775,9 @@ fn measure_chunk_subprocess(
         .arg(chunk.to_string());
     if let Some(c) = center {
         cmd.arg("--center").arg(c.to_string());
+    }
+    if let Some(model) = distortion {
+        DistortionArgs::pass(&mut cmd, model);
     }
     // Tuning measures a single-GPU pipeline (the cache is keyed by one device
     // name): pin the candidate to one GPU so it does not fan into the multi-GPU
@@ -1808,9 +1849,11 @@ fn tune_chunk(
     algo: Algorithm,
     center: Option<f32>,
     dtype: Dtype,
+    distortion: Option<&tomoxide::params::DistortionModel>,
     engine: &Engine,
 ) -> anyhow::Result<()> {
-    let mut probe = tomoxide::io::open_dxchange(&file.to_string_lossy())?;
+    // The corrected sizes: what `recon` with this model matches the cache on.
+    let mut probe = tomoxide::prep::distortion::open(&file.to_string_lossy(), distortion)?;
     let (nproj, nz, nx, _nflat, _ndark) = probe.read_sizes()?;
     drop(probe);
     let gpu = tomoxide::cuda::device_name().unwrap_or_else(|| "unknown".into());
@@ -1844,7 +1887,16 @@ fn tune_chunk(
 
     let mut results: Vec<(usize, f64)> = Vec::new();
     for &c in &candidates {
-        match measure_chunk_subprocess(&exe, engine.name(), &link, algorithm, center, dtype, c) {
+        match measure_chunk_subprocess(
+            &exe,
+            engine.name(),
+            &link,
+            algorithm,
+            center,
+            dtype,
+            distortion,
+            c,
+        ) {
             Ok(secs) => {
                 println!("  chunk={c:>4}: {secs:.2}s (wall, incl. process+CUDA init)");
                 results.push((c, secs));
