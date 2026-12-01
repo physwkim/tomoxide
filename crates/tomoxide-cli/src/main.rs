@@ -620,7 +620,7 @@ fn resolve(c: &CommonRecon) -> anyhow::Result<(ReconPlan, Config)> {
 /// tomocupy's `--nsino-per-chunk` default magnitude.
 const DEFAULT_PIPELINE_CHUNK: usize = 8;
 
-/// Minimum reconstructed width (`nx`) at which `recon` fans the CUDA TIFF job into
+/// Minimum detector width (`nx` before any distortion edge crop) at which `recon` fans the CUDA TIFF job into
 /// one z-shard process per GPU. Below this the per-process CUDA-init + startup
 /// overhead of the extra shards outweighs the parallelism, so multi-GPU runs stay
 /// on the single-GPU streaming pipeline. Empirical crossover on RTX 5000 Ada
@@ -1127,12 +1127,15 @@ fn main() -> anyhow::Result<()> {
                 // tomocupy). Smaller volumes stay on the single-GPU streaming path.
                 let devices = tomoxide::cuda::selected_devices();
                 let top_level = start_row.is_none() && end_row.is_none();
+                // The detector's width: a few cropped edge pixels leave the
+                // work the crossover was measured on.
+                let detector_nx = nx + 2 * plan.distortion.as_ref().map_or(0, |m| m.crop_edges);
                 let shardable = engine.name() == "cuda"
                     && matches!(save_format, tomoxide::io::SaveFormat::Tiff)
                     && top_level
                     && devices.len() > 1
                     && nz > devices.len()
-                    && nx >= MULTI_GPU_MIN_NX;
+                    && detector_nx >= MULTI_GPU_MIN_NX;
                 if shardable {
                     run_sharded_subprocesses(
                         &file,
