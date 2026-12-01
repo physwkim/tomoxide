@@ -27,6 +27,8 @@ description = "tomoxide desktop GUI (rsplot/egui)"
 default = ["sift-center"]
 cuda = ["tomoxide/cuda"]
 sift-center = ["tomoxide/sift-center"]
+# Lens-distortion correction of the projections (discorpy coefficient files).
+distortion = ["tomoxide/distortion"]
 
 [dependencies]
 # `version` (alongside `path`) is required to publish to crates.io: the

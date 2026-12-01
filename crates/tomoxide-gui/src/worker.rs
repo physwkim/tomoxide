@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use ndarray::Array2;
 use rsplot::egui;
 use tomoxide::align::PreppedStack;
+use tomoxide::params::DistortionModel;
 use tomoxide::recon::center::{RingCenter, TiltFocus};
 use tomoxide::{
     Algorithm, Angles, BackendKind, CancelToken, Center, Engine, Geometry, PrepOptions, ReconParams,
@@ -78,6 +79,10 @@ impl CenterMethod {
 pub enum Job {
     /// Probe a DXchange file: sizes + theta → [`Event::DatasetOpened`].
     OpenDataset(PathBuf),
+    /// Correct the dataset's lens distortion with this model from now on
+    /// (`None` ⇒ none): every later job reads through it. A changed frame size
+    /// (edge crop) is reported as a fresh [`Event::DatasetOpened`].
+    SetDistortion(Option<DistortionModel>),
     /// Read the raw sinogram at detector row `row` → [`Event::Sinogram`].
     ReadSinogram { row: usize },
     /// Reconstruct one slice in memory → [`Event::Preview`]. `generation` is
@@ -272,6 +277,20 @@ impl Drop for Worker {
     }
 }
 
+/// The opened dataset: its file and the lens-distortion model it is read
+/// through.
+#[derive(Clone, Debug, PartialEq)]
+struct Source {
+    path: PathBuf,
+    distortion: Option<DistortionModel>,
+}
+
+impl Source {
+    fn open(&self) -> tomoxide::Result<Box<dyn tomoxide::io::DatasetReader>> {
+        tomoxide::prep::distortion::open(&self.path.to_string_lossy(), self.distortion.as_ref())
+    }
+}
+
 fn worker_main(jobs: Receiver<Job>, events: Sender<Event>, ctx: egui::Context) {
     let send = |event: Event| {
         let _ = events.send(event);
@@ -295,7 +314,8 @@ fn worker_main(jobs: Receiver<Job>, events: Sender<Event>, ctx: egui::Context) {
 
     // Path of the currently opened dataset; per-job readers are opened fresh
     // (H5 handles stay on this thread; opens are cheap next to the reads).
-    let mut current: Option<PathBuf> = None;
+    let mut current: Option<Source> = None;
+    let mut distortion: Option<DistortionModel> = None;
     // The laminography jobs all need the WHOLE prepped stack — the rings average
     // every projection, and both sweeps back-project all of them — so unlike the
     // row-band jobs above there is nothing to read lazily. It costs
@@ -306,18 +326,55 @@ fn worker_main(jobs: Receiver<Job>, events: Sender<Event>, ctx: egui::Context) {
     while let Ok(job) = jobs.recv() {
         match job {
             Job::Shutdown => break,
-            Job::OpenDataset(path) => match probe(&path) {
-                Ok(meta) => {
-                    // The cache belongs to the old file; a new one invalidates it.
-                    prepped = None;
-                    current = Some(path);
-                    send(Event::DatasetOpened(Arc::new(meta)));
+            Job::OpenDataset(path) => {
+                let src = Source {
+                    path,
+                    distortion: distortion.clone(),
+                };
+                match probe(&src) {
+                    Ok(meta) => {
+                        // The cache belongs to the old file; a new one invalidates it.
+                        prepped = None;
+                        current = Some(src);
+                        send(Event::DatasetOpened(Arc::new(meta)));
+                    }
+                    Err(e) => send(Event::JobFailed {
+                        what: format!("open {}", src.path.display()),
+                        error: e.to_string(),
+                    }),
                 }
-                Err(e) => send(Event::JobFailed {
-                    what: format!("open {}", path.display()),
-                    error: e.to_string(),
-                }),
-            },
+            }
+            Job::SetDistortion(model) => {
+                let Some(old) = current.clone() else {
+                    distortion = model;
+                    continue;
+                };
+                let src = Source {
+                    path: old.path.clone(),
+                    distortion: model.clone(),
+                };
+                if src == old {
+                    continue;
+                }
+                // Probing first keeps the old view when the model is unusable.
+                match probe(&src) {
+                    Ok(meta) => {
+                        let crop =
+                            |m: &Option<DistortionModel>| m.as_ref().map_or(0, |m| m.crop_edges);
+                        let resized = crop(&old.distortion) != crop(&model);
+                        prepped = None;
+                        distortion = model;
+                        current = Some(src);
+                        if resized {
+                            send(Event::DatasetOpened(Arc::new(meta)));
+                        }
+                    }
+                    Err(e) => send(Event::JobFailed {
+                        what: "lens distortion".into(),
+                        error: e.to_string(),
+                    }),
+                }
+            }
             Job::ReadSinogram { row } => {
                 let Some(path) = &current else {
                     continue;
@@ -531,11 +588,11 @@ fn worker_main(jobs: Receiver<Job>, events: Sender<Event>, ctx: egui::Context) {
 /// kernel is.
 fn run_preview(
     engine: &Engine,
-    path: &std::path::Path,
+    src: &Source,
     spec: &PreviewSpec,
 ) -> tomoxide::Result<(usize, usize, Vec<f32>)> {
     let backend = engine.backend();
-    let (one, geom) = prep_slice(engine, path, spec)?;
+    let (one, geom) = prep_slice(engine, src, spec)?;
     let vol = tomoxide::recon::recon(&one, &geom, spec.algorithm, &spec.params, backend)?;
     let (_nz1, ny, nxo) = vol.dims();
     Ok((ny, nxo, vol.array.iter().copied().collect()))
@@ -545,10 +602,10 @@ fn run_preview(
 /// the shared front half of [`run_preview`] and [`run_lambda_sweep`].
 fn prep_slice(
     engine: &Engine,
-    path: &std::path::Path,
+    src: &Source,
     spec: &PreviewSpec,
 ) -> tomoxide::Result<(tomoxide::Tomo, Geometry)> {
-    let mut reader = tomoxide::io::open_dxchange(&path.to_string_lossy())?;
+    let mut reader = src.open()?;
     let (_nproj, nz, nx, _nflat, _ndark) = reader.read_sizes()?;
     let slice = spec.slice.min(nz.saturating_sub(1));
     let one = tomoxide::prep_band(
@@ -579,12 +636,12 @@ type LambdaSweepOut = (usize, usize, Vec<f32>, Vec<f64>, Vec<f64>);
 
 fn run_lambda_sweep(
     engine: &Engine,
-    path: &std::path::Path,
+    src: &Source,
     spec: &PreviewSpec,
     lambdas: &[f32],
 ) -> tomoxide::Result<LambdaSweepOut> {
     let backend = engine.backend();
-    let (one, geom) = prep_slice(engine, path, spec)?;
+    let (one, geom) = prep_slice(engine, src, spec)?;
 
     let mut frames = Vec::new();
     let mut residual = Vec::with_capacity(lambdas.len());
@@ -660,10 +717,16 @@ fn lamino_rings(
 fn ensure_prepped<'a>(
     engine: &Engine,
     slot: &'a mut Option<PreppedStack>,
-    path: &std::path::Path,
+    src: &Source,
 ) -> tomoxide::Result<&'a PreppedStack> {
-    if slot.as_ref().is_none_or(|st| st.path() != path) {
-        *slot = Some(PreppedStack::load(engine.backend(), path)?);
+    // A changed model clears the slot (`Job::SetDistortion`).
+    if slot.as_ref().is_none_or(|st| st.path() != src.path) {
+        let mut reader = src.open()?;
+        *slot = Some(PreppedStack::from_reader(
+            engine.backend(),
+            &src.path,
+            reader.as_mut(),
+        )?);
     }
     Ok(slot.as_ref().expect("just loaded"))
 }
@@ -675,12 +738,12 @@ fn ensure_prepped<'a>(
 /// sharpness metric.
 fn run_center_sweep(
     engine: &Engine,
-    path: &std::path::Path,
+    src: &Source,
     row: usize,
     range: (f32, f32, f32),
 ) -> tomoxide::Result<(Vec<f32>, usize, usize, Vec<f32>)> {
     let backend = engine.backend();
-    let mut reader = tomoxide::io::open_dxchange(&path.to_string_lossy())?;
+    let mut reader = src.open()?;
     let (_nproj, nz, _nx, _nflat, _ndark) = reader.read_sizes()?;
     let row = row.min(nz.saturating_sub(1));
     let mut ds = reader.read_chunk(row, row + 1)?;
@@ -705,13 +768,13 @@ fn run_center_sweep(
 /// cost: acceptable at tuning time, a row-band reader is the M2 fix).
 fn run_find_center(
     engine: &Engine,
-    path: &std::path::Path,
+    src: &Source,
     method: CenterMethod,
     row: usize,
     init: Option<f32>,
 ) -> tomoxide::Result<f32> {
     let backend = engine.backend();
-    let mut reader = tomoxide::io::open_dxchange(&path.to_string_lossy())?;
+    let mut reader = src.open()?;
     match method {
         CenterMethod::Vo | CenterMethod::Entropy => {
             let (_nproj, nz, _nx, _nflat, _ndark) = reader.read_sizes()?;
@@ -764,9 +827,12 @@ fn run_find_center(
     }
 }
 
-fn probe(path: &std::path::Path) -> tomoxide::Result<DatasetMeta> {
-    let mut reader = tomoxide::io::open_dxchange(&path.to_string_lossy())?;
-    let (nproj, nz, nx, nflat, ndark) = reader.read_sizes()?;
+fn probe(src: &Source) -> tomoxide::Result<DatasetMeta> {
+    let path = &src.path;
+    let mut reader = src.open()?;
+    let (nproj, nz, nx, _, _) = reader.read_sizes()?;
+    // The corrected reader holds no flat or dark frames; count the file's.
+    let (.., nflat, ndark) = tomoxide::io::open_dxchange(&path.to_string_lossy())?.read_sizes()?;
     let theta = reader.read_theta()?;
     let (_ny, _nx, frame0) =
         tomoxide::io::read_h5_frame(&path.to_string_lossy(), tomoxide::io::dxchange::DATA, 0)?;
@@ -795,8 +861,8 @@ fn probe(path: &std::path::Path) -> tomoxide::Result<DatasetMeta> {
 
 /// Raw counts sinogram at one detector row: `[nproj, 1, nx]` chunk flattened
 /// to a row-major `[nproj, nx]` image.
-fn read_sinogram(path: &std::path::Path, row: usize) -> tomoxide::Result<(usize, usize, Vec<f32>)> {
-    let mut reader = tomoxide::io::open_dxchange(&path.to_string_lossy())?;
+fn read_sinogram(src: &Source, row: usize) -> tomoxide::Result<(usize, usize, Vec<f32>)> {
+    let mut reader = src.open()?;
     let ds = reader.read_chunk(row, row + 1)?;
     let (nproj, _rows, nx) = ds.data.array.dim();
     let flat: Vec<f32> = ds.data.array.iter().copied().collect();
@@ -815,6 +881,13 @@ mod tests {
         ))
     }
 
+    fn source() -> Source {
+        Source {
+            path: fixture(),
+            distortion: None,
+        }
+    }
+
     /// The rings step is the one laminography job that needs no GPU: it loads +
     /// preps the whole stack (which the sweeps then reuse) and hands back both
     /// the estimate and the mean projection it came from. The image is not a
@@ -825,7 +898,7 @@ mod tests {
     fn lamino_rings_returns_the_mean_projection_it_measured() {
         let engine = Engine::new(BackendKind::Cpu).unwrap();
         let mut slot = None;
-        let st = ensure_prepped(&engine, &mut slot, &fixture()).unwrap();
+        let st = ensure_prepped(&engine, &mut slot, &source()).unwrap();
         let (ring, mean) = lamino_rings(st, engine.backend(), 1).unwrap();
         let (_nproj, nz, nx) = st.shape();
         assert_eq!(
@@ -852,8 +925,8 @@ mod tests {
     fn prepped_stack_is_cached_per_file() {
         let engine = Engine::new(BackendKind::Cpu).unwrap();
         let mut slot = None;
-        let first = ensure_prepped(&engine, &mut slot, &fixture()).unwrap() as *const PreppedStack;
-        let again = ensure_prepped(&engine, &mut slot, &fixture()).unwrap() as *const PreppedStack;
+        let first = ensure_prepped(&engine, &mut slot, &source()).unwrap() as *const PreppedStack;
+        let again = ensure_prepped(&engine, &mut slot, &source()).unwrap() as *const PreppedStack;
         assert_eq!(first, again, "the second call reloaded the same file");
         assert_eq!(slot.as_ref().unwrap().path(), fixture());
     }
@@ -873,9 +946,66 @@ mod tests {
             },
             prep: PrepOptions::default(),
         };
-        let (ny, nx, data) = run_preview(&engine, &fixture(), &spec).unwrap();
+        let (ny, nx, data) = run_preview(&engine, &source(), &spec).unwrap();
         assert_eq!(data.len(), ny * nx);
         assert!(data.iter().any(|&v| v != 0.0), "all-zero reconstruction");
+    }
+
+    /// A source with a model is read through the correction by every job: the
+    /// probe reports the cropped frame, the preview a different slice, and the
+    /// laminography stack the cropped projections.
+    #[cfg(feature = "distortion")]
+    #[test]
+    fn a_distortion_model_reaches_probe_preview_and_stack() {
+        let engine = Engine::new(BackendKind::Cpu).unwrap();
+        let plain = probe(&source()).unwrap();
+        let src = Source {
+            path: fixture(),
+            distortion: Some(DistortionModel {
+                xcenter: plain.nx as f64 / 2.0,
+                ycenter: 2.5,
+                factors: vec![1.0, -8.0e-3],
+                crop_edges: 1,
+            }),
+        };
+        let meta = probe(&src).unwrap();
+        assert_eq!((meta.nz, meta.nx), (plain.nz - 2, plain.nx - 2));
+        assert_eq!((meta.nflat, meta.ndark), (plain.nflat, plain.ndark));
+        let spec = PreviewSpec {
+            slice: 2,
+            algorithm: Algorithm::Fbp,
+            center: None,
+            params: ReconParams::default(),
+            prep: PrepOptions::default(),
+        };
+        let (ny, nx, data) = run_preview(&engine, &src, &spec).unwrap();
+        assert_eq!((ny, nx), (meta.nx, meta.nx));
+        assert!(data.iter().all(|v| v.is_finite()) && data.iter().any(|&v| v != 0.0));
+        let (_, raw_nx, sino) = read_sinogram(&src, 0).unwrap();
+        assert_eq!(raw_nx, meta.nx);
+        assert!(sino.iter().all(|v| v.is_finite()));
+        let mut slot = None;
+        let st = ensure_prepped(&engine, &mut slot, &src).unwrap();
+        assert_eq!(st.path(), fixture());
+    }
+
+    /// Without the feature a model is refused, not silently skipped.
+    #[cfg(not(feature = "distortion"))]
+    #[test]
+    fn a_distortion_model_is_refused_without_the_feature() {
+        let src = Source {
+            path: fixture(),
+            distortion: Some(DistortionModel {
+                xcenter: 30.0,
+                ycenter: 2.5,
+                factors: vec![1.0, -8.0e-3],
+                crop_edges: 0,
+            }),
+        };
+        let Err(err) = probe(&src) else {
+            panic!("probed through a model without the feature");
+        };
+        assert!(err.to_string().contains("`distortion` feature"), "{err}");
     }
 
     /// Phase retrieval previews through a row band (`prep_band`; the
@@ -903,7 +1033,7 @@ mod tests {
                 },
             },
         };
-        let (ny, nx, data) = run_preview(&engine, &fixture(), &spec).unwrap();
+        let (ny, nx, data) = run_preview(&engine, &source(), &spec).unwrap();
         assert_eq!(data.len(), ny * nx);
         assert!(data.iter().all(|v| v.is_finite()), "non-finite preview");
         assert!(data.iter().any(|&v| v != 0.0), "all-zero reconstruction");
@@ -938,7 +1068,7 @@ mod tests {
             },
             prep: PrepOptions::default(),
         };
-        let (ny, nx, data) = run_preview(&engine, &fixture(), &spec).unwrap();
+        let (ny, nx, data) = run_preview(&engine, &source(), &spec).unwrap();
         assert_eq!(data.len(), ny * nx);
         assert!(
             data.iter().all(|v| v.is_finite()),
@@ -964,7 +1094,7 @@ mod tests {
                 phase: PhaseMethod::None,
             },
         };
-        let (ny, nx, data) = run_preview(&engine, &fixture(), &spec).unwrap();
+        let (ny, nx, data) = run_preview(&engine, &source(), &spec).unwrap();
         assert_eq!(data.len(), ny * nx);
         assert!(data.iter().any(|&v| v != 0.0), "all-zero reconstruction");
     }
@@ -977,8 +1107,8 @@ mod tests {
     #[test]
     fn find_center_sift_links_and_runs() {
         let engine = Engine::new(BackendKind::Cpu).unwrap();
-        let meta = probe(&fixture()).unwrap();
-        match run_find_center(&engine, &fixture(), CenterMethod::Sift, meta.nz / 2, None) {
+        let meta = probe(&source()).unwrap();
+        match run_find_center(&engine, &source(), CenterMethod::Sift, meta.nz / 2, None) {
             Ok(c) => assert!(c.is_finite(), "sift center returned non-finite {c}"),
             Err(e) => eprintln!("sift center errored on the synthetic fixture (acceptable): {e}"),
         }
@@ -989,10 +1119,10 @@ mod tests {
     #[test]
     fn find_center_vo_and_entropy_run() {
         let engine = Engine::new(BackendKind::Cpu).unwrap();
-        let meta = probe(&fixture()).unwrap();
+        let meta = probe(&source()).unwrap();
         let mid = meta.nx as f32 / 2.0;
         for method in [CenterMethod::Vo, CenterMethod::Entropy] {
-            let c = run_find_center(&engine, &fixture(), method, meta.nz / 2, None).unwrap();
+            let c = run_find_center(&engine, &source(), method, meta.nz / 2, None).unwrap();
             assert!(
                 (c - mid).abs() < meta.nx as f32 / 4.0,
                 "{}: center {c} implausibly far from midline {mid}",
@@ -1006,12 +1136,12 @@ mod tests {
     #[test]
     fn center_sweep_shapes_match_candidates() {
         let engine = Engine::new(BackendKind::Cpu).unwrap();
-        let meta = probe(&fixture()).unwrap();
+        let meta = probe(&source()).unwrap();
         let mid = meta.nx as f32 / 2.0;
         // ± 1 px in 0.5 steps, stop nudged like the view: 5 candidates.
         let range = (mid - 1.0, mid + 1.25, 0.5);
         let (centers, ny, nx, frames) =
-            run_center_sweep(&engine, &fixture(), meta.nz / 2, range).unwrap();
+            run_center_sweep(&engine, &source(), meta.nz / 2, range).unwrap();
         assert_eq!(centers.len(), 5);
         assert_eq!((ny, nx), (meta.nx, meta.nx));
         assert_eq!(frames.len(), centers.len() * ny * nx);
@@ -1027,7 +1157,7 @@ mod tests {
     #[test]
     fn lambda_sweep_scores_lcurve() {
         let engine = Engine::new(BackendKind::Cpu).unwrap();
-        let meta = probe(&fixture()).unwrap();
+        let meta = probe(&source()).unwrap();
         let spec = PreviewSpec {
             slice: meta.nz / 2,
             algorithm: Algorithm::Tv,
@@ -1042,7 +1172,7 @@ mod tests {
         };
         let lambdas = [0.001_f32, 0.01, 0.1];
         let (ny, nx, frames, residual, roughness) =
-            run_lambda_sweep(&engine, &fixture(), &spec, &lambdas).unwrap();
+            run_lambda_sweep(&engine, &source(), &spec, &lambdas).unwrap();
         assert_eq!((ny, nx), (meta.nx, meta.nx));
         assert_eq!(frames.len(), lambdas.len() * ny * nx);
         assert_eq!(residual.len(), lambdas.len());
@@ -1077,7 +1207,7 @@ mod tests {
             eprintln!("skipping: engine resolved to {}", engine.name());
             return;
         }
-        let meta = probe(&fixture()).unwrap();
+        let meta = probe(&source()).unwrap();
         let spec = PreviewSpec {
             slice: meta.nz / 2,
             algorithm: Algorithm::Tv,
@@ -1093,7 +1223,7 @@ mod tests {
         };
         let lambdas = [0.001_f32, 0.01, 0.1];
         let (_ny, _nx, _frames, residual, roughness) =
-            run_lambda_sweep(&engine, &fixture(), &spec, &lambdas).unwrap();
+            run_lambda_sweep(&engine, &source(), &spec, &lambdas).unwrap();
         assert!(residual.iter().all(|v| v.is_finite() && *v > 0.0));
         assert!(roughness.iter().all(|v| v.is_finite()));
         // The residual axis must actually move with λ — a flat axis would mean
@@ -1110,8 +1240,8 @@ mod tests {
     #[test]
     fn find_center_pc_runs() {
         let engine = Engine::new(BackendKind::Cpu).unwrap();
-        let meta = probe(&fixture()).unwrap();
-        let c = run_find_center(&engine, &fixture(), CenterMethod::Pc, 0, None).unwrap();
+        let meta = probe(&source()).unwrap();
+        let c = run_find_center(&engine, &source(), CenterMethod::Pc, 0, None).unwrap();
         assert!(
             c > 0.0 && c < meta.nx as f32,
             "pc center {c} outside the detector"
@@ -1121,7 +1251,7 @@ mod tests {
     /// Probing the fixture yields its known dimensions.
     #[test]
     fn probe_reads_sizes_and_theta() {
-        let meta = probe(&fixture()).unwrap();
+        let meta = probe(&source()).unwrap();
         assert!(meta.nproj > 0 && meta.nz > 0 && meta.nx > 0);
         assert_eq!(meta.theta.len(), meta.nproj);
     }
