@@ -108,6 +108,17 @@ fn analytic(
     let n = grid_size(sino, params);
     let nz = sino.n_rows();
 
+    // gridrec and lprec invert the parallel-beam Radon transform slice by
+    // slice and never read the beam: under a tilted or diverging one they
+    // would return the parallel-beam volume as if it were the answer.
+    if !matches!(geom.beam, Beam::Parallel)
+        && matches!(algorithm, Algorithm::Gridrec | Algorithm::Lprec)
+    {
+        return Err(Error::InvalidParam(format!(
+            "{algorithm:?} reconstructs parallel beam only"
+        )));
+    }
+
     // gridrec is a Fourier-grid method that applies its own ramp internally
     // (needs only the Fft capability). Every other analytic method is a shared
     // FBP-filter pass followed by either a Fourier-grid gridding (fourierrec) or
@@ -1313,6 +1324,19 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn gridrec_and_lprec_refuse_a_tilted_beam() {
+        let (s, mut g) = tiny_sino();
+        g.beam = Beam::laminography(20.0);
+        for algorithm in [Algorithm::Gridrec, Algorithm::Lprec] {
+            let err = recon(&s, &g, algorithm, &ReconParams::default(), &NullBackend).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidParam(m) if m.contains("parallel beam only")),
+                "{algorithm:?}: {err:?}"
+            );
+        }
     }
 
     #[test]
