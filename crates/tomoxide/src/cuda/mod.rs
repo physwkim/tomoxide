@@ -668,7 +668,10 @@ impl Backend for CudaBackend {
     /// bandwidth. Falls back to a `Vec` if pinning fails.
     #[cfg(feature = "cuda")]
     fn alloc_host_buffer(&self, len: usize) -> Box<dyn crate::backend::HostBuffer> {
-        match cuda_impl::PinnedHostBuffer::new(len) {
+        // The reader thread allocates it, and pinning opens a context on the
+        // thread's device.
+        match cuda_impl::use_selected_device().and_then(|()| cuda_impl::PinnedHostBuffer::new(len))
+        {
             Ok(b) => Box::new(b),
             Err(_) => Box::new(crate::backend::VecHostBuffer::new(len)),
         }
@@ -1245,6 +1248,7 @@ mod cuda_impl {
             geom: &Geometry,
             out: &mut Volume<f32>,
         ) -> Result<()> {
+            use_selected_device()?;
             let pg = pair_geom(geom)?;
             let s = sino.as_layout(Layout::Sinogram); // [nz, nproj, ncols], no copy if already
             let nz = s.n_rows();
@@ -1379,6 +1383,7 @@ mod cuda_impl {
         /// width equals the grid `n`. Output is `[nz, nproj, n]` in
         /// `Sinogram` layout.
         fn project(&self, vol: &Volume<f32>, geom: &Geometry, out: &mut Tomo<f32>) -> Result<()> {
+            use_selected_device()?;
             let pg = pair_geom(geom)?;
             let (rh, ny, nx) = vol.dims(); // volume z-extent (== detector rows for parallel)
             if ny != nx {
@@ -2688,6 +2693,8 @@ mod cuda_impl {
                 }
             }
             let init = init_host.as_deref();
+            // The solvers below run on the calling thread's device.
+            use_selected_device()?;
             // One projector pair at the volume height for every solver; the
             // per-slice CGLS/GRAD/TIKH only get here for parallel beam (rh == nz).
             let pair = &DevPair::new(pair_geom(geom)?, nz, rh, n)?;
@@ -2810,6 +2817,16 @@ mod cuda_impl {
             return Err(Error::Backend(format!("cuda {what} failed ({rc})")));
         }
         Ok(())
+    }
+
+    /// Make the first selected device the calling thread's. The single-device
+    /// entry points call it first: a thread that never set one is on CUDA's
+    /// device 0, whatever `TOMOXIDE_CUDA_DEVICES` names.
+    pub(super) fn use_selected_device() -> Result<()> {
+        ck(
+            unsafe { ffi::tomoxide_cuda_set_device(*selected_devices().first().unwrap_or(&0)) },
+            "set_device",
+        )
     }
 
     /// Pad → cuFFT filter → crop → `cfunc_linerec` back-projection for one
@@ -9353,6 +9370,7 @@ mod cuda_impl {
             flat: &Frames<f32>,
             dark: &Frames<f32>,
         ) -> Result<()> {
+            use_selected_device()?;
             let (dark2d, denom) = crate::prep::normalize::darkflat_frames(flat, dark)?;
 
             let restore = data.layout == Layout::Sinogram;
@@ -9402,6 +9420,7 @@ mod cuda_impl {
 
         /// In-place `−ln(max(x, 1e-6))` (non-finite → 0) on the GPU.
         fn minus_log(&self, data: &mut Tomo<f32>) -> Result<()> {
+            use_selected_device()?;
             let n = data.array.len();
             let host = data
                 .array
