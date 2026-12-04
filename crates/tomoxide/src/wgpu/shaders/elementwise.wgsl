@@ -17,10 +17,12 @@ fn minus_log(@builtin(global_invocation_id) gid : vec3<u32>,
     ml_data[i] = select(0.0, out, abs(out) < 3.4028235e38);
 }
 
-// --- darkflat: (data - dark2d) / denom, broadcast over projections ----------
-// `dark2d`/`denom` are the frame-averaged dark and (flat-dark) planes (computed
-// host-side, with denom guarded away from zero); `data` is in projection layout
-// so element i = proj*plane_size + (row*cols+col), and rc = i % plane_size.
+// --- darkflat: (data - dark2d) / (denom + weight[p]*slope), per projection ---
+// `dark2d`/`denom` are the frame-averaged dark and (flat-dark) planes and
+// `slope` the (flat after - flat) plane, all computed host-side; `weight` is
+// one value per projection (slope and weight are zero for a flat that does not
+// drift). The denominator is guarded to 1 where it is below 1e-6. `data` is in
+// projection layout so element i = proj*plane_size + (row*cols+col).
 struct DfParams {
     n_elems    : u32,
     plane_size : u32,
@@ -32,6 +34,8 @@ struct DfParams {
 @group(0) @binding(1) var<storage, read>       df_dark  : array<f32>;
 @group(0) @binding(2) var<storage, read>       df_denom : array<f32>;
 @group(0) @binding(3) var<uniform>             df_params : DfParams;
+@group(0) @binding(4) var<storage, read>       df_slope  : array<f32>;
+@group(0) @binding(5) var<storage, read>       df_weight : array<f32>;
 
 @compute @workgroup_size(WG)
 fn darkflat(@builtin(global_invocation_id) gid : vec3<u32>,
@@ -39,7 +43,8 @@ fn darkflat(@builtin(global_invocation_id) gid : vec3<u32>,
     let i = gid.y * nwg.x * WG + gid.x;
     if (i >= df_params.n_elems) { return; }
     let rc = i % df_params.plane_size;
-    df_data[i] = (df_data[i] - df_dark[rc]) / df_denom[rc];
+    let d = df_denom[rc] + df_weight[i / df_params.plane_size] * df_slope[rc];
+    df_data[i] = (df_data[i] - df_dark[rc]) / select(d, 1.0, abs(d) < 1e-6);
 }
 
 // --- SIRT device-resident iteration kernels (IterativeReconstruct) -----------

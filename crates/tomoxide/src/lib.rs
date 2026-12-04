@@ -61,7 +61,7 @@ pub use backend::{
 };
 pub use cpu::CpuBackend;
 pub use cuda::CudaBackend;
-pub use data::{Dataset, Frames, Layout, Slice2D, Tomo, Volume};
+pub use data::{After, Dataset, Frames, Layout, Slice2D, Tomo, Volume};
 pub use dtype::{Complex32, Dtype, Element};
 pub use error::{Error, Result};
 pub use geometry::{Angles, Beam, Center, Detector, Geometry, ValidFov};

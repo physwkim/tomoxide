@@ -18,29 +18,89 @@ fn elementwise(backend: &dyn Backend) -> Result<&dyn crate::backend::Elementwise
     })
 }
 
-/// The two broadcast operands of dark/flat correction: `dark2d = mean(dark)`
-/// and `denom = flat2d − dark2d`, each `[nrow, ncol]`, with `denom` clamped to
-/// `1.0` wherever `|denom| < 1e-6` (the flat == dark divide-by-zero guard).
+/// The broadcast operands of dark/flat correction, each plane `[nrow, ncol]`:
+/// projection `p` becomes `(data − dark) / guard(denom + weight[p]·slope)`.
 ///
-/// Factored out so every consumer — the CPU/CUDA [`darkflat`](crate::backend::Elementwise::darkflat)
-/// kernels and the laminography fourierrec path that fuses the correction into
-/// its stage-1 upload — averages the frames identically (one owner, no drift).
-pub(crate) fn darkflat_frames(
-    flat: &Frames<f32>,
-    dark: &Frames<f32>,
-) -> Result<(Array2<f32>, Array2<f32>)> {
-    let dark2d = dark
-        .array
+/// Built only by [`darkflat_frames`], so every consumer — the CPU/CUDA/wgpu
+/// [`darkflat`](crate::backend::Elementwise::darkflat) kernels, the streaming
+/// raw-chunk path and the laminography fourierrec path that fuses the
+/// correction into its stage-1 upload — averages the frames identically.
+pub(crate) struct DarkFlat {
+    /// `mean(dark)`.
+    pub dark: Array2<f32>,
+    /// `mean(flat) − mean(dark)`, not yet guarded: a drifting flat moves it
+    /// per projection, so the kernels guard the value they divide by.
+    pub denom: Array2<f32>,
+    /// `mean(flat after) − mean(flat)` and each projection's weight, for a
+    /// flat taken before and after the scan.
+    pub drift: Option<(Array2<f32>, Vec<f32>)>,
+}
+
+impl DarkFlat {
+    /// The flat == dark divide-by-zero guard every kernel applies to its
+    /// denominator.
+    #[inline]
+    pub fn guard(v: f32) -> f32 {
+        if v.abs() < 1e-6 {
+            1.0
+        } else {
+            v
+        }
+    }
+
+    /// The operands must fit `[nproj, nrow, ncol]` projections; a drifting
+    /// flat needs one weight per projection.
+    pub fn check(&self, nproj: usize, nrow: usize, ncol: usize) -> Result<()> {
+        let planes = [
+            Some(&self.dark),
+            Some(&self.denom),
+            self.drift.as_ref().map(|d| &d.0),
+        ];
+        for plane in planes.into_iter().flatten() {
+            if plane.dim() != (nrow, ncol) {
+                return Err(Error::ShapeMismatch {
+                    expected: format!("flat/dark frame [{nrow}, {ncol}]"),
+                    found: format!("{:?}", plane.dim()),
+                });
+            }
+        }
+        match &self.drift {
+            Some((_, weight)) if weight.len() != nproj => Err(Error::ShapeMismatch {
+                expected: format!("{nproj} flat weights (one per projection)"),
+                found: format!("{}", weight.len()),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn mean_frame(array: &ndarray::Array3<f32>, what: &str) -> Result<Array2<f32>> {
+    array
         .mean_axis(ndarray::Axis(0))
-        .ok_or_else(|| Error::InvalidParam("empty dark stack".into()))?;
-    let flat2d = flat
-        .array
-        .mean_axis(ndarray::Axis(0))
-        .ok_or_else(|| Error::InvalidParam("empty flat stack".into()))?;
-    let mut denom = &flat2d - &dark2d;
-    // Guard against divide-by-zero where flat == dark.
-    denom.mapv_inplace(|v| if v.abs() < 1e-6 { 1.0 } else { v });
-    Ok((dark2d, denom))
+        .ok_or_else(|| Error::InvalidParam(format!("empty {what} stack")))
+}
+
+/// Average the flat/dark frames into the [`DarkFlat`] operands.
+pub(crate) fn darkflat_frames(flat: &Frames<f32>, dark: &Frames<f32>) -> Result<DarkFlat> {
+    if dark.after.is_some() {
+        return Err(Error::InvalidParam(
+            "dark frames taken after the scan are not interpolated".into(),
+        ));
+    }
+    let dark2d = mean_frame(&dark.array, "dark")?;
+    let flat2d = mean_frame(&flat.array, "flat")?;
+    let drift = match &flat.after {
+        Some(after) => Some((
+            mean_frame(&after.array, "after-scan flat")? - &flat2d,
+            after.weight.clone(),
+        )),
+        None => None,
+    };
+    Ok(DarkFlat {
+        denom: &flat2d - &dark2d,
+        dark: dark2d,
+        drift,
+    })
 }
 
 /// `(data − dark) / (flat − dark)` (tomopy `normalize.py:98`).

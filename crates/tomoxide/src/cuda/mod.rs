@@ -69,12 +69,11 @@ impl CudaBackend {
 /// prep between), it hands the recon a `LamNorm` and the recon applies the
 /// correction to each projection chunk it already uploads for stage 1.
 ///
-/// `darkflat` carries `(mean(dark), denom)` — each `[deth·detw]`, the exact
-/// operands `crate::prep::normalize::darkflat_frames` produces — or `None`
-/// when the dataset had no flat/dark (already-normalized input); minus-log is
-/// always applied, matching `normalize_dataset`.
+/// `darkflat` carries the operands `crate::prep::normalize::darkflat_frames`
+/// produces, or `None` when the dataset had no flat/dark (already-normalized
+/// input); minus-log is always applied, matching `normalize_dataset`.
 pub struct LamNorm {
-    darkflat: Option<(Vec<f32>, Vec<f32>)>,
+    darkflat: Option<crate::prep::normalize::DarkFlat>,
 }
 
 impl LamNorm {
@@ -82,13 +81,7 @@ impl LamNorm {
     /// `normalize_dataset` (darkflat when both are present, minus-log always).
     pub fn from_dataset(ds: &crate::data::Dataset<f32>) -> Result<Self> {
         let darkflat = match (&ds.flat, &ds.dark) {
-            (Some(flat), Some(dark)) => {
-                let (dark2d, denom) = crate::prep::normalize::darkflat_frames(flat, dark)?;
-                Some((
-                    dark2d.into_raw_vec_and_offset().0,
-                    denom.into_raw_vec_and_offset().0,
-                ))
-            }
+            (Some(flat), Some(dark)) => Some(crate::prep::normalize::darkflat_frames(flat, dark)?),
             _ => None,
         };
         Ok(Self { darkflat })
@@ -700,6 +693,7 @@ mod cuda_impl {
     use crate::params::{FilterName, StripeMethod};
     use crate::pipeline::{check_cancel, CancelToken};
     use crate::prep::alignment::{spline_coeffs, SPLINE_PAD};
+    use crate::prep::normalize::{darkflat_frames, DarkFlat};
     use ndarray::{s, Array3, ArrayView3, ArrayViewMut2, Axis};
     use rayon::prelude::*;
     use rayon::{ThreadPool, ThreadPoolBuilder};
@@ -712,6 +706,82 @@ mod cuda_impl {
     struct DevBuf {
         ptr: *mut c_void,
         bytes: usize,
+    }
+
+    /// Run the darkflat kernel on `nproj` projections at `data`, the first of
+    /// which is projection `p0` of the scan the `[nproj_scan]` weights in
+    /// `drift = (slope, weight)` describe.
+    ///
+    /// # Safety
+    /// Every pointer is a live device buffer of the size the kernel reads.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn darkflat_dev(
+        data: *mut c_void,
+        dark: &DevBuf,
+        denom: &DevBuf,
+        drift: Option<&(DevBuf, DevBuf)>,
+        p0: usize,
+        nproj: usize,
+        nz: usize,
+        nx: usize,
+        stream: *mut c_void,
+    ) -> i32 {
+        let (slope, weight) = match drift {
+            Some((slope, weight)) => (
+                slope.ptr as *const c_void,
+                (weight.ptr as *const f32).add(p0) as *const c_void,
+            ),
+            None => (std::ptr::null(), std::ptr::null()),
+        };
+        ffi::tomoxide_darkflat(
+            data, dark.ptr, denom.ptr, slope, weight, nproj, nz, nx, stream,
+        )
+    }
+
+    /// Device copy of the [`DarkFlat`] operands.
+    struct DevDarkFlat {
+        dark: DevBuf,
+        denom: DevBuf,
+        drift: Option<(DevBuf, DevBuf)>,
+    }
+
+    impl DevDarkFlat {
+        fn upload(ops: &DarkFlat) -> Result<Self> {
+            let plane = |a: &ndarray::Array2<f32>| -> Result<DevBuf> {
+                DevBuf::from_host_f32(a.as_slice().expect("contiguous darkflat plane"))
+            };
+            Ok(Self {
+                dark: plane(&ops.dark)?,
+                denom: plane(&ops.denom)?,
+                drift: match &ops.drift {
+                    Some((slope, weight)) => Some((plane(slope)?, DevBuf::from_host_f32(weight)?)),
+                    None => None,
+                },
+            })
+        }
+
+        /// See [`darkflat_dev`].
+        unsafe fn apply(
+            &self,
+            data: *mut c_void,
+            p0: usize,
+            nproj: usize,
+            nz: usize,
+            nx: usize,
+            stream: *mut c_void,
+        ) -> i32 {
+            darkflat_dev(
+                data,
+                &self.dark,
+                &self.denom,
+                self.drift.as_ref(),
+                p0,
+                nproj,
+                nz,
+                nx,
+                stream,
+            )
+        }
     }
 
     impl DevBuf {
@@ -4675,10 +4745,13 @@ mod cuda_impl {
         // minus-logged in place, then transposed into `sino`. Always f32 (the
         // darkflat/minuslog kernels are f32); the f16 cast happens at the
         // transpose step. `dark2d`/`denom` hold the host-averaged `[nz, ncols]`
-        // correction frames (matching `CudaBackend::darkflat`).
+        // correction frames (matching `CudaBackend::darkflat`); `drift` holds the
+        // `[nz, ncols]` slope and `[nproj]` weights of a flat taken before and
+        // after the scan, allocated on the first chunk that has one.
         proj: DevBuf,
         dark2d: DevBuf,
         denom: DevBuf,
+        drift: Option<(DevBuf, DevBuf)>,
         // f16 only: device-side f32 staging so the host uploads/downloads f32 and
         // the f32↔f16 cast runs on the GPU (`f2h_ker`/`h2f_ker`), instead of the
         // host rayon convert. `sino_f32` receives the H2D'd f32 sinogram (cast →
@@ -4966,6 +5039,7 @@ mod cuda_impl {
                 proj,
                 dark2d,
                 denom,
+                drift: None,
                 sino_f32,
                 f_f32,
                 ti_scratch: None,
@@ -5111,36 +5185,38 @@ mod cuda_impl {
             // driver staging copy.
             self.proj.copy_from_host_f32(data)?;
             // Dark/flat correction on the device, mirroring `CudaBackend::darkflat`
-            // (host-averaged `dark2d`, clamped `denom`, device broadcast) so the
-            // output is bit-identical to the host normalize path. Skipped when
-            // flat/dark are absent (already-normalized input).
+            // (the same host-averaged operands, device broadcast) so the output
+            // is bit-identical to the host normalize path. Skipped when flat/dark
+            // are absent (already-normalized input).
             if let (Some(flat), Some(dark)) = (flat, dark) {
-                let dark2d = dark
-                    .array
-                    .mean_axis(Axis(0))
-                    .ok_or_else(|| Error::InvalidParam("empty dark stack".into()))?;
-                let flat2d = flat
-                    .array
-                    .mean_axis(Axis(0))
-                    .ok_or_else(|| Error::InvalidParam("empty flat stack".into()))?;
-                if dark2d.dim() != (nz, ncols) {
-                    return Err(Error::ShapeMismatch {
-                        expected: format!("flat/dark frame [{nz}, {ncols}]"),
-                        found: format!("{:?}", dark2d.dim()),
-                    });
-                }
-                let mut denom = &flat2d - &dark2d;
-                denom.mapv_inplace(|v| if v.abs() < 1e-6 { 1.0 } else { v });
+                let ops = darkflat_frames(flat, dark)?;
+                ops.check(nproj, nz, ncols)?;
                 self.dark2d
-                    .copy_from_host_f32(dark2d.as_slice().expect("contiguous dark2d"))?;
+                    .copy_from_host_f32(ops.dark.as_slice().expect("contiguous dark2d"))?;
                 self.denom
-                    .copy_from_host_f32(denom.as_slice().expect("contiguous denom"))?;
+                    .copy_from_host_f32(ops.denom.as_slice().expect("contiguous denom"))?;
+                if let Some((slope, weight)) = &ops.drift {
+                    if self.drift.is_none() {
+                        let fsz = std::mem::size_of::<f32>();
+                        self.drift = Some((
+                            DevBuf::new(self.max_nz * ncols * fsz)?,
+                            DevBuf::new(nproj * fsz)?,
+                        ));
+                    }
+                    let (d_slope, d_weight) = self.drift.as_ref().expect("allocated above");
+                    d_slope.copy_from_host_f32(slope.as_slice().expect("contiguous slope"))?;
+                    d_weight.copy_from_host_f32(weight)?;
+                }
+                // A chunk without a drifting flat must not reuse an earlier one's.
+                let drift = self.drift.as_ref().filter(|_| ops.drift.is_some());
                 ck(
                     unsafe {
-                        ffi::tomoxide_darkflat(
+                        darkflat_dev(
                             self.proj.ptr,
-                            self.dark2d.ptr,
-                            self.denom.ptr,
+                            &self.dark2d,
+                            &self.denom,
+                            drift,
+                            0,
                             nproj,
                             nz,
                             ncols,
@@ -6923,7 +6999,7 @@ mod cuda_impl {
             let rbuf = DevBuf::new(nthetac * deth * ne * csz)?;
             // Fused flat/dark + minus-log frames, uploaded once (broadcast over
             // every theta-chunk). `Some(_)` ⟹ normalize each raw chunk in stage 1.
-            let fused = lam_upload_norm(norm, deth, detw)?;
+            let fused = lam_upload_norm(norm, nproj, deth, detw)?;
             run_lam_conveyor(
                 &chunks1,
                 deth * detw * fsz,
@@ -6936,11 +7012,11 @@ mod cuda_impl {
                     par_copy(&mut slab[..len], &proj[base..base + len]);
                 },
                 |din, dout, ci| {
-                    let tc = chunks1[ci].1;
+                    let (t0, tc) = chunks1[ci];
                     let nlines = (tc * deth) as i64;
                     // Normalize the raw projection chunk in place before filtering.
                     if let Some(df) = &fused {
-                        lam_fuse_normalize(din, tc, deth, detw, df.as_ref().map(|(d, e)| (d, e)))?;
+                        lam_fuse_normalize(din, t0, tc, deth, detw, df.as_ref())?;
                     }
                     ck(
                         unsafe {
@@ -7355,22 +7431,23 @@ mod cuda_impl {
     /// immediately before ramp filtering. These are the same darkflat/minus-log
     /// kernels `normalize_dataset` runs on the whole stack, applied per stage-1
     /// chunk so the standalone full-stack GPU round-trip (upload → normalize →
-    /// download → re-upload) is skipped. `darkflat` is the uploaded `[deth·detw]`
-    /// `(dark2d, denom)` frames (broadcast over the `tc` projections) or `None`
+    /// download → re-upload) is skipped. `darkflat` is the uploaded operands
+    /// (broadcast over the `tc` projections starting at projection `t0`) or `None`
     /// for already-normalized input; minus-log always runs (matching
     /// `normalize_dataset`). Enqueued on the same null/per-thread stream as the
     /// ramp kernels, so it is ordered before them without an extra sync.
     fn lam_fuse_normalize(
         din: *mut c_void,
+        t0: usize,
         tc: usize,
         deth: usize,
         detw: usize,
-        darkflat: Option<(&DevBuf, &DevBuf)>,
+        darkflat: Option<&DevDarkFlat>,
     ) -> Result<()> {
         let null = std::ptr::null_mut::<c_void>();
-        if let Some((dark, denom)) = darkflat {
+        if let Some(df) = darkflat {
             ck(
-                unsafe { ffi::tomoxide_darkflat(din, dark.ptr, denom.ptr, tc, deth, detw, null) },
+                unsafe { df.apply(din, t0, tc, deth, detw, null) },
                 "lam_fuse_darkflat",
             )?;
         }
@@ -7381,30 +7458,24 @@ mod cuda_impl {
         Ok(())
     }
 
-    /// Upload a [`LamNorm`]'s darkflat frames to the device once (they broadcast
-    /// over every theta-chunk), validating their `[deth·detw]` shape. `Some(_)` ⟹
-    /// stage 1 applies minus-log; the inner `Option` is the uploaded darkflat
-    /// frames. Returns `None` when no fused normalization was requested.
-    #[allow(clippy::type_complexity)]
+    /// Upload a [`LamNorm`]'s darkflat operands to the device once (they
+    /// broadcast over every theta-chunk), validating them against the
+    /// `[nproj, deth, detw]` stack. `Some(_)` ⟹ stage 1 applies minus-log; the
+    /// inner `Option` is the uploaded operands. Returns `None` when no fused
+    /// normalization was requested.
     fn lam_upload_norm(
         norm: Option<&super::LamNorm>,
+        nproj: usize,
         deth: usize,
         detw: usize,
-    ) -> Result<Option<Option<(DevBuf, DevBuf)>>> {
+    ) -> Result<Option<Option<DevDarkFlat>>> {
         match norm {
             None => Ok(None),
             Some(nrm) => match &nrm.darkflat {
                 None => Ok(Some(None)),
-                Some((dark2d, denom)) => {
-                    if dark2d.len() != deth * detw || denom.len() != deth * detw {
-                        return Err(Error::InvalidParam(
-                            "lamino fused normalize: dark2d/denom must be [deth, detw]".into(),
-                        ));
-                    }
-                    Ok(Some(Some((
-                        DevBuf::from_host_f32(dark2d)?,
-                        DevBuf::from_host_f32(denom)?,
-                    ))))
+                Some(ops) => {
+                    ops.check(nproj, deth, detw)?;
+                    Ok(Some(Some(DevDarkFlat::upload(ops)?)))
                 }
             },
         }
@@ -7668,7 +7739,7 @@ mod cuda_impl {
             let rbuf = DevBuf::new(nthetac * deth * ne * csz)?;
             // Fused flat/dark + minus-log frames, uploaded once (broadcast over
             // every theta-chunk). `Some(_)` ⟹ normalize each raw chunk in stage 1.
-            let fused = lam_upload_norm(norm, deth, detw)?;
+            let fused = lam_upload_norm(norm, nproj, deth, detw)?;
             let cstream = Stream::new()?;
             let ev_uploaded = [Event::new()?, Event::new()?];
             let ev_consumed = [Event::new()?, Event::new()?];
@@ -7697,7 +7768,7 @@ mod cuda_impl {
                 let nlines = (tc * deth) as i64;
                 // Normalize the raw projection chunk in place before filtering.
                 if let Some(df) = &fused {
-                    lam_fuse_normalize(din.ptr, tc, deth, detw, df.as_ref().map(|(d, e)| (d, e)))?;
+                    lam_fuse_normalize(din.ptr, t0, tc, deth, detw, df.as_ref())?;
                 }
                 ck(
                     unsafe {
@@ -9360,10 +9431,10 @@ mod cuda_impl {
     }
 
     impl Elementwise for CudaBackend {
-        /// `(data − mean(dark)) / max(mean(flat) − mean(dark), 1e-6)` on the GPU
-        /// (tomocupy `darkflat_correction`). Frame averages and the clamped
-        /// denominator are computed host-side; the per-projection broadcast runs
-        /// on the device.
+        /// `(data − mean(dark)) / (mean(flat) − mean(dark))` on the GPU (tomocupy
+        /// `darkflat_correction`), the flat blended per projection when it was
+        /// taken before and after the scan. Frame averages are computed
+        /// host-side; the per-projection broadcast runs on the device.
         fn darkflat(
             &self,
             data: &mut Tomo<f32>,
@@ -9371,32 +9442,22 @@ mod cuda_impl {
             dark: &Frames<f32>,
         ) -> Result<()> {
             use_selected_device()?;
-            let (dark2d, denom) = crate::prep::normalize::darkflat_frames(flat, dark)?;
+            let ops = darkflat_frames(flat, dark)?;
 
             let restore = data.layout == Layout::Sinogram;
             if restore {
                 *data = data.to_layout(Layout::Projection);
             }
             let (nproj, nz, nx) = data.array.dim();
+            ops.check(nproj, nz, nx)?;
             {
                 let host = data
                     .array
                     .as_slice()
                     .ok_or_else(|| Error::InvalidParam("non-contiguous data".into()))?;
                 let d_data = DevBuf::from_host_f32(host)?;
-                let d_dark = DevBuf::from_host_f32(dark2d.as_slice().expect("contiguous dark2d"))?;
-                let d_denom = DevBuf::from_host_f32(denom.as_slice().expect("contiguous denom"))?;
-                let rc = unsafe {
-                    ffi::tomoxide_darkflat(
-                        d_data.ptr,
-                        d_dark.ptr,
-                        d_denom.ptr,
-                        nproj,
-                        nz,
-                        nx,
-                        std::ptr::null_mut(),
-                    )
-                };
+                let d_ops = DevDarkFlat::upload(&ops)?;
+                let rc = unsafe { d_ops.apply(d_data.ptr, 0, nproj, nz, nx, std::ptr::null_mut()) };
                 if rc != 0 {
                     return Err(Error::Backend(format!("cuda darkflat failed ({rc})")));
                 }

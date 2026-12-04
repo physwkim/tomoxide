@@ -179,19 +179,25 @@ fn cuda_fourierrec_lamino_fused_normalize_matches_separate() {
     for k in 0..3 {
         flat.index_axis_mut(Axis(0), k).assign(&flat_frame);
     }
+    // The field dims across the scan: the flat is taken before and after it,
+    // so each stage-1 chunk must blend the two at its own place in the scan.
+    let after = flat.mapv(|v| 0.6 * v);
     let mut raw = atten.array.clone();
     for p in 0..nproj {
+        let w = p as f32 / nproj as f32;
         for y in 0..nz {
             for x in 0..n {
                 let a = raw[[p, y, x]];
-                raw[[p, y, x]] =
-                    dark_frame[[y, x]] + (flat_frame[[y, x]] - dark_frame[[y, x]]) * (-a).exp();
+                let field = flat_frame[[y, x]] * (1.0 - 0.4 * w);
+                raw[[p, y, x]] = dark_frame[[y, x]] + (field - dark_frame[[y, x]]) * (-a).exp();
             }
         }
     }
+    let mut flat = Frames::new(flat);
+    flat.after = Some(tomoxide::After::in_scan_order(after, nproj));
     let ds = Dataset {
         data: Tomo::new(raw, Layout::Projection),
-        flat: Some(Frames::new(flat)),
+        flat: Some(flat),
         dark: Some(Frames::new(dark)),
         theta: angles.0.clone(),
     };

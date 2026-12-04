@@ -426,17 +426,28 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // plane) and derive the sinogram case by converting it, so the detector
         // plane stays consistent with the dark/flat planes in both layouts.
         let proj_base = ramp_tomo(3, 4, 5, Layout::Projection);
-        for layout in [Layout::Projection, Layout::Sinogram] {
+        // The same flat, and one blended with frames taken after the scan.
+        let mut drifting = flat.clone();
+        drifting.after = Some(crate::data::After::in_scan_order(
+            flat.array.mapv(|v| 0.7 * v + 0.2),
+            3,
+        ));
+        for (layout, flat) in [
+            (Layout::Projection, &flat),
+            (Layout::Sinogram, &flat),
+            (Layout::Projection, &drifting),
+            (Layout::Sinogram, &drifting),
+        ] {
             let base = proj_base.to_layout(layout);
             let mut g = base.clone();
             let mut c = base.clone();
             be.elementwise()
                 .unwrap()
-                .darkflat(&mut g, &flat, &dark)
+                .darkflat(&mut g, flat, &dark)
                 .unwrap();
             cpu.elementwise()
                 .unwrap()
-                .darkflat(&mut c, &flat, &dark)
+                .darkflat(&mut c, flat, &dark)
                 .unwrap();
 
             assert_eq!(g.layout, c.layout, "layout preserved");

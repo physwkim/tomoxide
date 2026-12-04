@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
-use crate::data::{Dataset, Frames, Layout, Tomo, Volume};
+use crate::data::{After, Dataset, Frames, Layout, Tomo, Volume};
 use crate::error::{Error, Result};
 use ndarray::{Array3, Axis};
 use rayon::prelude::*;
@@ -23,6 +23,10 @@ pub mod dxchange {
     pub const DATA: &str = "/exchange/data";
     /// Flat (white) fields, shape `[nflat, nz, nx]`.
     pub const DATA_WHITE: &str = "/exchange/data_white";
+    /// Rotation angle each flat field was taken at, degrees, `[nflat]`
+    /// (optional). Flats on both sides of the scan's middle angle are blended
+    /// per projection; absent, or all on one side, they are averaged.
+    pub const THETA_WHITE: &str = "/exchange/theta_white";
     /// Dark fields, shape `[ndark, nz, nx]`.
     pub const DATA_DARK: &str = "/exchange/data_dark";
     /// Projection angles `[nproj]` (optional — generated uniformly if absent).
@@ -356,6 +360,20 @@ pub fn open_dxchange(path: &str) -> Result<Box<dyn DatasetReader>> {
     Ok(Box::new(H5DxchangeReader::open(path)?))
 }
 
+/// The flat and dark frames and the angles of the DXchange file at `path`,
+/// as its readers hand them to the correction, without the projections.
+pub fn read_dxchange_fields(path: &str) -> Result<ChunkAux> {
+    let mut r = H5DxchangeReader::open(path)?;
+    let [_, nz, nx] = r.data_shape()?;
+    let theta = r.read_theta()?;
+    let flat = r.read_flat(&theta, |ds| read_frames(ds, nz, nx))?;
+    let dark = match r.optional(dxchange::DATA_DARK)? {
+        Some(ds) => Some(Frames::new(read_frames(&ds, nz, nx)?)),
+        None => None,
+    };
+    Ok(ChunkAux { flat, dark, theta })
+}
+
 /// Read frame `index` of a 3-D `[n, ny, nx]` HDF5 dataset as
 /// `(ny, nx, row-major f32)`, converting from any numeric on-disk dtype (the
 /// same dispatch the DXchange readers use — real beamline stacks are usually
@@ -493,6 +511,62 @@ impl H5DxchangeReader {
     }
 }
 
+impl H5DxchangeReader {
+    /// The flat frames, `read` loading the `[nflat, rows, nx]` dataset, split
+    /// by `theta_white` about the middle of the scan's angles `theta`.
+    fn read_flat(
+        &self,
+        theta: &[f32],
+        read: impl Fn(&H5Dataset) -> Result<Array3<f32>>,
+    ) -> Result<Option<Frames<f32>>> {
+        let Some(ds) = self.optional(dxchange::DATA_WHITE)? else {
+            return Ok(None);
+        };
+        let all = read(&ds)?;
+        let Some(at) = self.optional(dxchange::THETA_WHITE)? else {
+            return Ok(Some(Frames::new(all)));
+        };
+        let at: Vec<f32> = read_f32_vec(&at)?
+            .into_iter()
+            .map(|d| d / 180.0 * std::f32::consts::PI)
+            .collect();
+        if at.len() != all.dim().0 {
+            return Err(Error::ShapeMismatch {
+                expected: format!("{} theta_white (one per flat)", all.dim().0),
+                found: format!("{}", at.len()),
+            });
+        }
+        Ok(Some(before_after(all, &at, theta)))
+    }
+}
+
+/// Flats `all` taken at angles `at`, as the correction blends them over a
+/// scan of angles `theta`: those on the first projection's side of the scan's
+/// middle angle, and those on the last one's side as the other half, each
+/// projection weighted by its angle between the two sets' mean angles. Flats
+/// all on one side are one averaged set. The side, not a tolerance, decides:
+/// angles recorded with jitter do not split a set taken in one go.
+fn before_after(all: Array3<f32>, at: &[f32], theta: &[f32]) -> Frames<f32> {
+    let (Some(&first), Some(&last)) = (theta.first(), theta.last()) else {
+        return Frames::new(all);
+    };
+    let mid = (first + last) / 2.0;
+    let near_first = |a: f32| (a <= mid) == (first <= last);
+    let (a, b): (Vec<usize>, Vec<usize>) = (0..at.len()).partition(|&i| near_first(at[i]));
+    if a.is_empty() || b.is_empty() || first == last {
+        return Frames::new(all);
+    }
+    let mean = |idx: &[usize]| idx.iter().map(|&i| at[i]).sum::<f32>() / idx.len() as f32;
+    let (ta, tb) = (mean(&a), mean(&b));
+    Frames {
+        array: all.select(Axis(0), &a),
+        after: Some(After {
+            array: all.select(Axis(0), &b),
+            weight: theta.iter().map(|&t| (t - ta) / (tb - ta)).collect(),
+        }),
+    }
+}
+
 impl DatasetReader for H5DxchangeReader {
     fn read_sizes(&mut self) -> Result<(usize, usize, usize, usize, usize)> {
         let [nproj, nz, nx] = self.data_shape()?;
@@ -527,15 +601,12 @@ impl DatasetReader for H5DxchangeReader {
         let [nproj, nz, nx] = self.data_shape()?;
         let data = read_f32_array(&self.required(dxchange::DATA)?, (nproj, nz, nx))?;
 
-        let flat = match self.optional(dxchange::DATA_WHITE)? {
-            Some(ds) => Some(Frames::new(read_frames(&ds, nz, nx)?)),
-            None => None,
-        };
+        let theta = self.read_theta()?;
+        let flat = self.read_flat(&theta, |ds| read_frames(ds, nz, nx))?;
         let dark = match self.optional(dxchange::DATA_DARK)? {
             Some(ds) => Some(Frames::new(read_frames(&ds, nz, nx)?)),
             None => None,
         };
-        let theta = self.read_theta()?;
 
         Ok(Dataset {
             data: Tomo::new(data, Layout::Projection),
@@ -564,13 +635,10 @@ impl DatasetReader for H5DxchangeReader {
         };
 
         let data = slab(&self.required(dxchange::DATA)?, nproj)?;
-        let flat = match self.optional(dxchange::DATA_WHITE)? {
-            Some(ds) => {
-                let nf = ds.shape().first().copied().unwrap_or(0);
-                Some(Frames::new(slab(&ds, nf)?))
-            }
-            None => None,
-        };
+        let theta = self.read_theta()?;
+        let flat = self.read_flat(&theta, |ds| {
+            slab(ds, ds.shape().first().copied().unwrap_or(0))
+        })?;
         let dark = match self.optional(dxchange::DATA_DARK)? {
             Some(ds) => {
                 let nd = ds.shape().first().copied().unwrap_or(0);
@@ -578,7 +646,6 @@ impl DatasetReader for H5DxchangeReader {
             }
             None => None,
         };
-        let theta = self.read_theta()?;
 
         Ok(Dataset {
             data: Tomo::new(data, Layout::Projection),
@@ -626,13 +693,10 @@ impl DatasetReader for H5DxchangeReader {
                 found: e.to_string(),
             })
         };
-        let flat = match self.optional(dxchange::DATA_WHITE)? {
-            Some(ds) => {
-                let nf = ds.shape().first().copied().unwrap_or(0);
-                Some(Frames::new(slab(&ds, nf)?))
-            }
-            None => None,
-        };
+        let theta = self.read_theta()?;
+        let flat = self.read_flat(&theta, |ds| {
+            slab(ds, ds.shape().first().copied().unwrap_or(0))
+        })?;
         let dark = match self.optional(dxchange::DATA_DARK)? {
             Some(ds) => {
                 let nd = ds.shape().first().copied().unwrap_or(0);
@@ -640,7 +704,6 @@ impl DatasetReader for H5DxchangeReader {
             }
             None => None,
         };
-        let theta = self.read_theta()?;
 
         Ok(ChunkAux { flat, dark, theta })
     }
@@ -1424,6 +1487,39 @@ impl VolumeWriter for ZarrWriter {
 mod tests {
     use super::*;
     use ndarray::Slice;
+
+    /// `n` flats, flat `f` all of value `f`.
+    fn numbered(n: usize) -> Array3<f32> {
+        Array3::from_shape_fn((n, 1, 1), |(f, _, _)| f as f32)
+    }
+
+    /// Flats recorded a hair apart on one side of the scan are one set.
+    #[test]
+    fn flats_on_one_side_of_the_scan_are_averaged() {
+        let theta = [0.0, 1.0, 2.0, 3.0];
+        let f = before_after(numbered(3), &[0.0, 1e-4, 2e-4], &theta);
+        assert_eq!(f.array, numbered(3));
+        assert!(f.after.is_none());
+        let f = before_after(numbered(2), &[3.0, 4.0], &theta);
+        assert!(f.after.is_none());
+    }
+
+    /// A file holding part of a scan keeps each projection's own weight.
+    #[test]
+    fn a_projection_is_weighted_by_its_own_angle() {
+        let f = before_after(numbered(2), &[0.0, 4.0], &[0.0, 1.0, 3.0]);
+        assert_eq!(f.after.unwrap().weight, [0.0, 0.25, 0.75]);
+    }
+
+    /// A scan turning the other way starts at its highest angle.
+    #[test]
+    fn a_descending_scan_starts_at_its_first_angle() {
+        let f = before_after(numbered(2), &[0.0, 4.0], &[4.0, 3.0, 1.0]);
+        assert_eq!(f.array[[0, 0, 0]], 1.0);
+        let after = f.after.unwrap();
+        assert_eq!(after.array[[0, 0, 0]], 0.0);
+        assert_eq!(after.weight, [0.0, 0.25, 0.75]);
+    }
 
     #[test]
     fn dxchange_paths_are_stable() {
