@@ -124,12 +124,36 @@ pub type Slice2D<T = f32> = Array2<T>;
 pub struct Frames<T = f32> {
     /// The backing array `[frame, row, col]`.
     pub array: Array3<T>,
+    /// Frames taken after the scan, when the field drifted across it: each
+    /// projection is then corrected with a blend of `array` and these.
+    pub after: Option<After<T>>,
+}
+
+/// The second half of a flat field taken before and after the scan (Savu
+/// `TimeBasedCorrection`): projection `p` uses
+/// `mean(before)·(1 − weight[p]) + mean(after)·weight[p]`.
+#[derive(Clone, Debug)]
+pub struct After<T = f32> {
+    /// The frames taken after the scan, `[frame, row, col]`.
+    pub array: Array3<T>,
+    /// Each projection's position between the two sets, `0` = before and
+    /// `1` = after; one per projection, so it follows a subset of them.
+    pub weight: Vec<f32>,
+}
+
+impl<T> After<T> {
+    /// `after` frames for a scan of `nproj` projections taken in file order:
+    /// projection `p` sits at `p / nproj`, as Savu weights it.
+    pub fn in_scan_order(array: Array3<T>, nproj: usize) -> Self {
+        let weight = (0..nproj).map(|p| p as f32 / nproj as f32).collect();
+        Self { array, weight }
+    }
 }
 
 impl<T> Frames<T> {
     /// Wrap a `[frame, row, col]` array.
     pub fn new(array: Array3<T>) -> Self {
-        Self { array }
+        Self { array, after: None }
     }
 
     /// Number of frames.

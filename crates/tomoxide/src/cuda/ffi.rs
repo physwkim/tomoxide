@@ -571,13 +571,18 @@ unsafe extern "C" {
     pub fn tomoxide_filter_free(handle: *mut c_void);
 
     // --- elementwise preprocessing ---
-    /// `(data − dark2d) / denom` over a `[nproj, nz, nx]` projection volume;
-    /// `dark2d`/`denom` are device `[nz, nx]`. Returns 0 on success.
+    /// `(data − dark2d) / (denom + weight[p]·slope)` over a `[nproj, nz, nx]`
+    /// projection volume, the denominator guarded to 1 where it is below
+    /// 1e-6; `dark2d`/`denom`/`slope` are device `[nz, nx]`, `weight` device
+    /// `[nproj]`. A null `slope` is a flat that does not drift (`weight` is
+    /// then unread). Returns 0 on success.
     #[must_use]
     pub fn tomoxide_darkflat(
         data: *mut c_void,
         dark2d: *const c_void,
         denom: *const c_void,
+        slope: *const c_void,
+        weight: *const c_void,
         nproj: usize,
         nz: usize,
         nx: usize,

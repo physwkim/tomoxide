@@ -115,6 +115,8 @@ cargo run --release -p tomoxide-cli -- recon scan.h5 --algorithm fbp
 ```
 
 The input is a DXchange/HDF5 file (`/exchange/{data,data_white,data_dark,theta}`).
+Flats taken before and after the scan, told apart by `/exchange/theta_white`,
+are blended for each projection by its angle between the two sets.
 Output is written next to the input as `<name>_rec` — a directory of per-slice
 TIFFs by default, or a single `.h5` / `.zarr` with `--save_format`. Don't have a
 dataset? Generate a synthetic one:

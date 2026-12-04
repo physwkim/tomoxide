@@ -118,16 +118,26 @@ impl Elementwise for CpuBackend {
     ///
     /// Ports tomocupy `proc_functions.darkflat_correction` (proc_functions.py:55).
     fn darkflat(&self, data: &mut Tomo<f32>, flat: &Frames<f32>, dark: &Frames<f32>) -> Result<()> {
-        let (dark2d, denom) = crate::prep::normalize::darkflat_frames(flat, dark)?;
+        use crate::prep::normalize::DarkFlat;
+        let ops = crate::prep::normalize::darkflat_frames(flat, dark)?;
 
         // Process in projection layout so each slab is [row, col].
         let restore = data.layout == Layout::Sinogram;
         if restore {
             *data = data.to_layout(Layout::Projection);
         }
-        for mut slab in data.array.axis_iter_mut(Axis(0)) {
-            slab -= &dark2d;
-            slab /= &denom;
+        let (nproj, nrow, ncol) = data.array.dim();
+        ops.check(nproj, nrow, ncol)?;
+        for (p, slab) in data.array.axis_iter_mut(Axis(0)).enumerate() {
+            let zip = ndarray::Zip::from(slab).and(&ops.dark).and(&ops.denom);
+            match &ops.drift {
+                None => zip.for_each(|x, &d, &e| *x = (*x - d) / DarkFlat::guard(e)),
+                Some((slope, weight)) => {
+                    let w = weight[p];
+                    zip.and(slope)
+                        .for_each(|x, &d, &e, &s| *x = (*x - d) / DarkFlat::guard(e + w * s));
+                }
+            }
         }
         if restore {
             *data = data.to_layout(Layout::Sinogram);

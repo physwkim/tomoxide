@@ -56,21 +56,10 @@ impl Elementwise for WgpuBackend {
     /// `(data − dark) / (flat − dark)`, averaging the flat/dark frame stacks.
     ///
     /// Mirrors [`CpuBackend::darkflat`](../../tomoxide_cpu): the frame averaging
-    /// and the divide-by-zero guard run host-side (a single mean per plane,
-    /// cheap and order-sensitive), then the per-element broadcast subtraction
-    /// and division run on the GPU.
+    /// runs host-side (a single mean per plane, cheap and order-sensitive),
+    /// then the per-element broadcast subtraction and division run on the GPU.
     fn darkflat(&self, data: &mut Tomo<f32>, flat: &Frames<f32>, dark: &Frames<f32>) -> Result<()> {
-        let dark2d = dark
-            .array
-            .mean_axis(Axis(0))
-            .ok_or_else(|| Error::InvalidParam("empty dark stack".into()))?;
-        let flat2d = flat
-            .array
-            .mean_axis(Axis(0))
-            .ok_or_else(|| Error::InvalidParam("empty flat stack".into()))?;
-        let mut denom = &flat2d - &dark2d;
-        // Guard against divide-by-zero where flat == dark.
-        denom.mapv_inplace(|v| if v.abs() < 1e-6 { 1.0 } else { v });
+        let ops = crate::prep::normalize::darkflat_frames(flat, dark)?;
 
         // Work in projection layout so element i = proj*plane + (row*cols+col)
         // and the dark/denom plane is indexed by `i % plane`.
@@ -79,17 +68,18 @@ impl Elementwise for WgpuBackend {
             *data = data.to_layout(Layout::Projection);
         }
         let (np, nr, nc) = data.array.dim();
-        if dark2d.dim() != (nr, nc) {
-            return Err(Error::ShapeMismatch {
-                expected: format!("{:?}", (nr, nc)),
-                found: format!("{:?}", dark2d.dim()),
-            });
-        }
+        ops.check(np, nr, nc)?;
         let plane = nr * nc;
+        // The shader always blends; a flat that does not drift blends by zero.
+        let (slope, weight) = match ops.drift {
+            Some(drift) => drift,
+            None => (ndarray::Array2::zeros((nr, nc)), vec![0.0; np]),
+        };
 
         let host: Vec<f32> = data.array.iter().copied().collect();
-        let dark_std = dark2d.as_standard_layout();
-        let denom_std = denom.as_standard_layout();
+        let dark_std = ops.dark.as_standard_layout();
+        let denom_std = ops.denom.as_standard_layout();
+        let slope_std = slope.as_standard_layout();
         let data_buf = self.storage_rw("df_data", &host);
         let dark_buf = self.storage_ro("df_dark", dark_std.as_slice().expect("standard layout"));
         let denom_buf = self.storage_ro("df_denom", denom_std.as_slice().expect("standard layout"));
@@ -100,10 +90,19 @@ impl Elementwise for WgpuBackend {
             _pad1: 0,
         };
         let param_buf = self.uniform("df_params", &params);
+        let slope_buf = self.storage_ro("df_slope", slope_std.as_slice().expect("standard layout"));
+        let weight_buf = self.storage_ro("df_weight", &weight);
         self.dispatch1d(
             ELEMENTWISE_WGSL,
             "darkflat",
-            &[&data_buf, &dark_buf, &denom_buf, &param_buf],
+            &[
+                &data_buf,
+                &dark_buf,
+                &denom_buf,
+                &param_buf,
+                &slope_buf,
+                &weight_buf,
+            ],
             host.len() as u32,
         );
         let out = self.download_f32(&data_buf, host.len());

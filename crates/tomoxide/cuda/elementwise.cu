@@ -10,15 +10,22 @@
 #include <cstddef>
 #include <cuda_runtime.h>
 
-// data[p, z, x] = (data[p, z, x] - dark2d[z, x]) / denom[z, x]
-// data is [nproj, nz, nx] (projection layout); dark2d/denom are [nz, nx].
+// data[p, z, x] = (data[p, z, x] - dark2d[z, x]) / d, with
+// d = denom[z, x] + weight[p] * slope[z, x] and d = 1 where |d| < 1e-6.
+// data is [nproj, nz, nx] (projection layout); dark2d/denom/slope are [nz, nx],
+// weight is [nproj]. slope == nullptr is a flat that does not drift.
 __global__ void darkflat_ker(float* data, const float* dark2d, const float* denom,
-                             int nproj, int nz, int nx) {
+                             const float* slope, const float* weight, int nproj, int nz,
+                             int nx) {
   long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-  long long total = (long long) nproj * nz * nx;
+  long long plane = (long long) nz * nx;
+  long long total = (long long) nproj * plane;
   if (i >= total) return;
-  long long frame = i % ((long long) nz * nx);  // (z, x) within a projection
-  data[i] = (data[i] - dark2d[frame]) / denom[frame];
+  long long frame = i % plane;  // (z, x) within a projection
+  float d = denom[frame];
+  if (slope) d += weight[i / plane] * slope[frame];
+  if (fabsf(d) < 1e-6f) d = 1.0f;
+  data[i] = (data[i] - dark2d[frame]) / d;
 }
 
 // data[i] = -ln(max(data[i], 1e-6)); non-finite -> 0  (tomopy minus_log).
@@ -145,14 +152,14 @@ int tomoxide_unpack_pairs(const void* src, void* dst, size_t nz, size_t n, void*
 }
 
 // Returns 0 on success, the cudaError_t otherwise.
-int tomoxide_darkflat(void* data, const void* dark2d, const void* denom, size_t nproj,
-                      size_t nz, size_t nx, void* stream) {
+int tomoxide_darkflat(void* data, const void* dark2d, const void* denom, const void* slope,
+                      const void* weight, size_t nproj, size_t nz, size_t nx, void* stream) {
   long long total = (long long) nproj * nz * nx;
   int block = 256;
   int grid = (int) ((total + block - 1) / block);
   darkflat_ker<<<grid, block, 0, (cudaStream_t) stream>>>(
-      (float*) data, (const float*) dark2d, (const float*) denom, (int) nproj, (int) nz,
-      (int) nx);
+      (float*) data, (const float*) dark2d, (const float*) denom, (const float*) slope,
+      (const float*) weight, (int) nproj, (int) nz, (int) nx);
   return (int) cudaGetLastError();
 }
 
