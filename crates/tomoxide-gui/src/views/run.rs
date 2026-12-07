@@ -163,6 +163,7 @@ impl RunView {
         let mut cfg = tomoxide::config::Config::default();
         tune.write_config(&mut cfg)?;
         cfg.file_name = meta.path.display().to_string();
+        cfg.set_format(meta.format.as_ref());
         cfg.backend = self.backend.clone();
         cfg.save_format = self.save_format.clone();
         cfg.dtype = self.dtype.clone();

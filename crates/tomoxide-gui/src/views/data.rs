@@ -1,4 +1,5 @@
-//! Data mode (docs/GUI.md §2 Data): open a DXchange file, inspect its
+//! Data mode (docs/GUI.md §2 Data): open a DXchange file or another
+//! beamline's scan, inspect its
 //! metadata, browse projections, plot theta, and inspect raw sinograms.
 
 use std::sync::Arc;
@@ -7,22 +8,21 @@ use std::sync::mpsc::Sender;
 use rsplot::egui_wgpu::RenderState;
 use rsplot::{CurveData, Frame, FrameLoader, ImageStack, ImageView, ItemHandle, Plot1D, egui};
 
+use tomoxide::io::beamline::{FORMATS, Format, Given, Projections};
+
 use crate::worker::{DatasetMeta, Job};
 
-/// Projection-browser loader: same `"file::dataset::index"` source format as
-/// rsplot's `Hdf5FrameLoader`, but reading through tomoxide's dtype-dispatching
-/// HDF5 frame read — real beamline stacks are usually `uint16`, which rsplot's
+/// Projection-browser loader: frame `index` of the opened scan for a
+/// `"path::index"` source, read through tomoxide's dtype-dispatching frame
+/// read — real beamline stacks are usually `uint16`, which rsplot's
 /// own loader rejects (it reads only 4/8-byte float datasets).
-struct DxFrameLoader;
+struct DxFrameLoader(Arc<Projections>);
 
 impl FrameLoader for DxFrameLoader {
     fn load(&self, source: &str) -> Option<Frame> {
-        let parts: Vec<&str> = source.split("::").collect();
-        let [path, data_path, index] = parts.as_slice() else {
-            return None;
-        };
+        let (_, index) = source.rsplit_once("::")?;
         let index = index.parse::<usize>().ok()?;
-        let (ny, nx, data) = tomoxide::io::read_h5_frame(path, data_path, index).ok()?;
+        let (ny, nx, data) = self.0.frame(index).ok()?;
         Some(Frame::new(
             nx as u32,
             ny as u32,
@@ -34,6 +34,16 @@ impl FrameLoader for DxFrameLoader {
 
 pub struct DataView {
     path_input: String,
+    /// The format to open the path as; empty ⇒ a DXchange file.
+    format_name: String,
+    /// The first and last projection's angles in degrees, as typed.
+    first_deg: String,
+    last_deg: String,
+    /// What the opened scan's format was given beyond these (from a recipe),
+    /// kept for the next open as that format.
+    given: Given,
+    /// Why the inputs above are not a format.
+    format_error: Option<String>,
     meta: Option<Arc<DatasetMeta>>,
     /// Projection browser: lazy per-frame HDF5 loads on background threads.
     stack: ImageStack,
@@ -52,7 +62,6 @@ pub struct DataView {
 impl DataView {
     pub fn new(render_state: &RenderState) -> Self {
         let mut stack = ImageStack::new(render_state, 0);
-        stack.set_loader(Arc::new(DxFrameLoader));
         stack.set_n_prefetch(2);
         stack.set_table_visible(false);
         let mut theta_plot = Plot1D::new(render_state, 10);
@@ -77,6 +86,11 @@ impl DataView {
         *sino_plot.position_info_mut() = rsplot::PositionInfo::new(Vec::new());
         DataView {
             path_input: String::new(),
+            format_name: String::new(),
+            first_deg: String::new(),
+            last_deg: String::new(),
+            given: Given::default(),
+            format_error: None,
             meta: None,
             stack,
             theta_plot,
@@ -88,18 +102,41 @@ impl DataView {
         }
     }
 
+    /// The format the inputs name; `None` ⇒ a DXchange file.
+    fn format(&self) -> Result<Option<Format>, String> {
+        if self.format_name.is_empty() {
+            return Ok(None);
+        }
+        let deg = |typed: &str, what: &str| match typed.trim() {
+            "" => Ok(None),
+            typed => typed
+                .parse::<f64>()
+                .map(Some)
+                .map_err(|_| format!("{what} angle {typed:?} is not a number of degrees")),
+        };
+        Ok(Some(Format {
+            name: self.format_name.clone(),
+            given: self.given.clone(),
+            first_deg: deg(&self.first_deg, "first")?,
+            last_deg: deg(&self.last_deg, "last")?,
+        }))
+    }
+
     /// Route a finished open here (from the app's event loop).
     pub fn on_dataset(&mut self, meta: Arc<DatasetMeta>) {
         self.path_input = meta.path.display().to_string();
+        let format = meta.format.as_ref();
+        self.format_name = format.map(|f| f.name.clone()).unwrap_or_default();
+        let typed = |deg: Option<f64>| deg.map(|d| d.to_string()).unwrap_or_default();
+        self.first_deg = typed(format.and_then(|f| f.first_deg));
+        self.last_deg = typed(format.and_then(|f| f.last_deg));
+        self.given = format.map(|f| f.given.clone()).unwrap_or_default();
+        self.format_error = None;
         // Projection browser sources: one frame per angle.
+        self.stack
+            .set_loader(Arc::new(DxFrameLoader(meta.projections.clone())));
         let sources: Vec<String> = (0..meta.nproj)
-            .map(|i| {
-                format!(
-                    "{}::{}::{i}",
-                    meta.path.display(),
-                    tomoxide::io::dxchange::DATA
-                )
-            })
+            .map(|i| format!("{}::{i}", meta.path.display()))
             .collect();
         self.stack.set_sources(sources);
         // Raw-count display range from frame 0 (the stack has no autoscale).
@@ -159,23 +196,67 @@ impl DataView {
         }
 
         ui.horizontal(|ui| {
-            if ui.button("Open…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("HDF5", &["h5", "hdf5"])
-                    .pick_file()
-            {
-                self.path_input = path.display().to_string();
-                let _ = jobs.send(Job::OpenDataset(path));
+            let mut open = false;
+            if ui.button("Open…").clicked() {
+                // Another beamline's scan may be a file of any extension, a
+                // folder, or a file-name prefix (typed into the path).
+                let dialog = match self.format_name.is_empty() {
+                    true => rfd::FileDialog::new().add_filter("HDF5", &["h5", "hdf5"]),
+                    false => rfd::FileDialog::new(),
+                };
+                if let Some(path) = dialog.pick_file() {
+                    self.path_input = path.display().to_string();
+                    open = true;
+                }
+            }
+            egui::ComboBox::from_id_salt("data_format")
+                .selected_text(match self.format_name.as_str() {
+                    "" => "DXchange",
+                    name => name,
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.format_name, String::new(), "DXchange");
+                    for name in FORMATS {
+                        ui.selectable_value(&mut self.format_name, name.to_string(), name);
+                    }
+                })
+                .response
+                .on_hover_text("how the scan is laid out (the beamline's format)");
+            let mut entered = false;
+            if !self.format_name.is_empty() {
+                for (deg, hint) in [
+                    (&mut self.first_deg, "first °"),
+                    (&mut self.last_deg, "last °"),
+                ] {
+                    let resp = ui
+                        .add(
+                            egui::TextEdit::singleline(deg)
+                                .hint_text(hint)
+                                .desired_width(56.0),
+                        )
+                        .on_hover_text("for a format whose files state no angles");
+                    entered |= resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                }
             }
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut self.path_input)
-                    .hint_text("path/to/dxchange.h5")
+                    .hint_text("path/to/dxchange.h5, or the format's file, folder or prefix")
                     .desired_width(f32::INFINITY),
             );
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let _ = jobs.send(Job::OpenDataset(self.path_input.clone().into()));
+            entered |= resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if open || entered {
+                match self.format() {
+                    Ok(format) => {
+                        self.format_error = None;
+                        let _ = jobs.send(Job::OpenDataset(self.path_input.clone().into(), format));
+                    }
+                    Err(e) => self.format_error = Some(e),
+                }
             }
         });
+        if let Some(e) = &self.format_error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
         ui.separator();
 
         let Some(meta) = self.meta.clone() else {

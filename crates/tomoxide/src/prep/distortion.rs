@@ -11,6 +11,7 @@
 //! feature; without it a model is refused.
 
 use crate::error::{Error, Result};
+use crate::io::beamline::Format;
 use crate::io::DatasetReader;
 use crate::params::DistortionModel;
 
@@ -42,9 +43,14 @@ pub fn load_model(path: &std::path::Path) -> Result<DistortionModel> {
     }
 }
 
-/// [`open_dxchange`](crate::io::open_dxchange), corrected by `model` if any.
-pub fn open(path: &str, model: Option<&DistortionModel>) -> Result<Box<dyn DatasetReader>> {
-    let reader = crate::io::open_dxchange(path)?;
+/// The scan at `path` — a DXchange file, or another beamline's laid out as
+/// `format` — corrected by `model` if any.
+pub fn open(
+    path: &str,
+    format: Option<&Format>,
+    model: Option<&DistortionModel>,
+) -> Result<Box<dyn DatasetReader>> {
+    let reader = crate::io::beamline::open(path, format)?;
     match model {
         Some(model) => corrected(reader, model),
         None => Ok(reader),

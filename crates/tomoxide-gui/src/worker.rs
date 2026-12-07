@@ -13,15 +13,20 @@ use std::sync::mpsc::{Receiver, Sender};
 use ndarray::Array2;
 use rsplot::egui;
 use tomoxide::align::PreppedStack;
+use tomoxide::io::beamline::{self, Format, Projections};
 use tomoxide::params::DistortionModel;
 use tomoxide::recon::center::{RingCenter, TiltFocus};
 use tomoxide::{
     Algorithm, Angles, BackendKind, CancelToken, Center, Engine, Geometry, PrepOptions, ReconParams,
 };
 
-/// Metadata of the opened DXchange dataset (read once per open).
+/// Metadata of the opened dataset (read once per open).
 pub struct DatasetMeta {
     pub path: PathBuf,
+    /// How the scan is laid out; `None` ⇒ a DXchange file.
+    pub format: Option<Format>,
+    /// The raw projections, for the browser.
+    pub projections: Arc<Projections>,
     pub nproj: usize,
     pub nz: usize,
     pub nx: usize,
@@ -77,8 +82,9 @@ impl CenterMethod {
 
 /// Work requests from the UI thread.
 pub enum Job {
-    /// Probe a DXchange file: sizes + theta → [`Event::DatasetOpened`].
-    OpenDataset(PathBuf),
+    /// Probe a scan — a DXchange file, or the given format's file, folder or
+    /// prefix: sizes + theta → [`Event::DatasetOpened`].
+    OpenDataset(PathBuf, Option<Format>),
     /// Correct the dataset's lens distortion with this model from now on
     /// (`None` ⇒ none): every later job reads through it. A changed frame size
     /// (edge crop) is reported as a fresh [`Event::DatasetOpened`].
@@ -277,17 +283,22 @@ impl Drop for Worker {
     }
 }
 
-/// The opened dataset: its file and the lens-distortion model it is read
-/// through.
+/// The opened dataset: its file, how that is laid out, and the
+/// lens-distortion model it is read through.
 #[derive(Clone, Debug, PartialEq)]
 struct Source {
     path: PathBuf,
+    format: Option<Format>,
     distortion: Option<DistortionModel>,
 }
 
 impl Source {
     fn open(&self) -> tomoxide::Result<Box<dyn tomoxide::io::DatasetReader>> {
-        tomoxide::prep::distortion::open(&self.path.to_string_lossy(), self.distortion.as_ref())
+        tomoxide::prep::distortion::open(
+            &self.path.to_string_lossy(),
+            self.format.as_ref(),
+            self.distortion.as_ref(),
+        )
     }
 }
 
@@ -326,9 +337,10 @@ fn worker_main(jobs: Receiver<Job>, events: Sender<Event>, ctx: egui::Context) {
     while let Ok(job) = jobs.recv() {
         match job {
             Job::Shutdown => break,
-            Job::OpenDataset(path) => {
+            Job::OpenDataset(path, format) => {
                 let src = Source {
                     path,
+                    format,
                     distortion: distortion.clone(),
                 };
                 match probe(&src) {
@@ -351,6 +363,7 @@ fn worker_main(jobs: Receiver<Job>, events: Sender<Event>, ctx: egui::Context) {
                 };
                 let src = Source {
                     path: old.path.clone(),
+                    format: old.format.clone(),
                     distortion: model.clone(),
                 };
                 if src == old {
@@ -832,10 +845,11 @@ fn probe(src: &Source) -> tomoxide::Result<DatasetMeta> {
     let mut reader = src.open()?;
     let (nproj, nz, nx, _, _) = reader.read_sizes()?;
     // The corrected reader holds no flat or dark frames; count the file's.
-    let (.., nflat, ndark) = tomoxide::io::open_dxchange(&path.to_string_lossy())?.read_sizes()?;
+    let text = path.to_string_lossy();
+    let (.., nflat, ndark) = beamline::open(&text, src.format.as_ref())?.read_sizes()?;
     let theta = reader.read_theta()?;
-    let (_ny, _nx, frame0) =
-        tomoxide::io::read_h5_frame(&path.to_string_lossy(), tomoxide::io::dxchange::DATA, 0)?;
+    let projections = Projections::open(&text, src.format.as_ref())?;
+    let (_ny, _nx, frame0) = projections.frame(0)?;
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
     for &v in &frame0 {
@@ -849,6 +863,8 @@ fn probe(src: &Source) -> tomoxide::Result<DatasetMeta> {
     }
     Ok(DatasetMeta {
         path: path.to_path_buf(),
+        format: src.format.clone(),
+        projections: Arc::new(projections),
         nproj,
         nz,
         nx,
@@ -884,8 +900,37 @@ mod tests {
     fn source() -> Source {
         Source {
             path: fixture(),
+            format: None,
             distortion: None,
         }
+    }
+
+    /// A scan opened as a beamline's format is the one the plain open sees,
+    /// frame for frame.
+    #[test]
+    fn a_format_is_probed_and_paged_as_the_scan_it_holds() {
+        let plain = probe(&source()).unwrap();
+        let src = Source {
+            format: Some(Format::named("aps_tomoscan_hdf5")),
+            ..source()
+        };
+        let meta = probe(&src).unwrap();
+        assert_eq!(meta.format, src.format);
+        assert_eq!(
+            (meta.nproj, meta.nz, meta.nx, meta.nflat, meta.ndark),
+            (plain.nproj, plain.nz, plain.nx, plain.nflat, plain.ndark)
+        );
+        assert_eq!(meta.theta, plain.theta);
+        assert_eq!(meta.data_range, plain.data_range);
+        let last = meta.nproj - 1;
+        assert_eq!(
+            meta.projections.frame(last).unwrap(),
+            plain.projections.frame(last).unwrap()
+        );
+        assert_eq!(
+            read_sinogram(&src, 1).unwrap(),
+            read_sinogram(&source(), 1).unwrap()
+        );
     }
 
     /// The rings step is the one laminography job that needs no GPU: it loads +
@@ -961,6 +1006,7 @@ mod tests {
         let plain = probe(&source()).unwrap();
         let src = Source {
             path: fixture(),
+            format: None,
             distortion: Some(DistortionModel {
                 xcenter: plain.nx as f64 / 2.0,
                 ycenter: 2.5,
@@ -995,6 +1041,7 @@ mod tests {
     fn a_distortion_model_is_refused_without_the_feature() {
         let src = Source {
             path: fixture(),
+            format: None,
             distortion: Some(DistortionModel {
                 xcenter: 30.0,
                 ycenter: 2.5,
