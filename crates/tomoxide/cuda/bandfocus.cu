@@ -2,98 +2,132 @@
 // the device, the focus of a laminography band back-projected from them, and
 // that focus's derivative over every frame's shift and the centre.
 //
-// The move is `PreppedStack::moved` at roll 0 (cubic B-spline of exp(−p) at
-// (i + dy, j + dx), then −log), read from coefficients made on the host by
-// `prep::alignment::spline_coeffs`. The derivative is exact for the
-// reconstruction the band comes from: `framedot3_ker` reads the filtered
-// frames at the same taps with the same weights as `backprojection_ker`.
+// The move is `PreppedStack::moved` at roll 0 (`prep::alignment::shift_frames`
+// of exp(−p), then −log): the fraction of a pixel a phase ramp on the spectrum
+// of the frames the host made periodic, the whole pixels a gather. The
+// derivative is exact for the reconstruction the band comes from:
+// `framedot3_ker` reads the filtered frames at the same taps with the same
+// weights as `backprojection_ker`.
 
 #include <cuda_runtime.h>
+#include <cufft.h>
+#include <cufftXt.h>
 #include <math.h>
 #include <stddef.h>
 
 #include "projgeom.cuh"
 
-#define SPLINE_PAD 12 // prep::alignment::SPLINE_PAD
-
-// prep::alignment's bspline_weights, and their derivative over f.
-static __device__ __forceinline__ void bspline_w(float f, float *w)
+// prep::alignment::shift_phase's factor at frequency k of a period n for the
+// fraction f, and its derivative over f.
+static __device__ __forceinline__ void shift_phase(int k, int n, float f, float *p, float *dp)
 {
-    float one = 1.0f - f, sq = f * f, one_sq = one * one;
-    w[0] = (1.0f / 6.0f) * one_sq * one;
-    w[1] = 2.0f / 3.0f - 0.5f * sq * (2.0f - f);
-    w[2] = 2.0f / 3.0f - 0.5f * one_sq * (2.0f - one);
-    w[3] = (1.0f / 6.0f) * sq * f;
+    const float pi = 3.14159265358979323846f;
+    if (2 * k == n)
+    {
+        float sn, cs;
+        sincosf(pi * f, &sn, &cs);
+        p[0] = cs;
+        p[1] = 0.0f;
+        dp[0] = -pi * sn;
+        dp[1] = 0.0f;
+        return;
+    }
+    float kf = (float)(2 * k > n ? k - n : k);
+    float sn, cs;
+    sincosf(2.0f * pi * kf * f / (float)n, &sn, &cs);
+    float rate = 2.0f * pi * kf / (float)n;
+    p[0] = cs;
+    p[1] = sn;
+    dp[0] = -rate * sn;
+    dp[1] = rate * cs;
 }
 
-static __device__ __forceinline__ void bspline_dw(float f, float *d)
+// out [alen][h][w/2+1] = spec · the phase of each frame's fractional shift over
+// h·w; `by` 1 for that phase's derivative over dx, 2 over dy.
+static __global__ void phase_ker(float2 *out, const float2 *spec, const float *dy, const float *dx,
+                                 int h, int w, int by)
 {
-    float one = 1.0f - f;
-    d[0] = -0.5f * one * one;
-    d[1] = -2.0f * f + 1.5f * f * f;
-    d[2] = 2.0f * one - 1.5f * one * one;
-    d[3] = 0.5f * f * f;
+    int kx = blockDim.x * blockIdx.x + threadIdx.x;
+    int ky = blockDim.y * blockIdx.y + threadIdx.y;
+    int t = blockIdx.z;
+    int wf = w / 2 + 1;
+    if (kx >= wf || ky >= h)
+        return;
+    float fy = dy[t] - rintf(dy[t]), fx = dx[t] - rintf(dx[t]);
+    float px[2], dpx[2], py[2], dpy[2];
+    shift_phase(kx, w, fx, px, dpx);
+    shift_phase(ky, h, fy, py, dpy);
+    const float *a = by == 1 ? dpx : px, *b = by == 2 ? dpy : py;
+    float scale = 1.0f / ((float)h * (float)w);
+    float re = (a[0] * b[0] - a[1] * b[1]) * scale, im = (a[0] * b[1] + a[1] * b[0]) * scale;
+    size_t o = ((size_t)t * h + ky) * wf + kx;
+    float2 v = spec[o];
+    out[o].x = v.x * re - v.y * im;
+    out[o].y = v.x * im + v.y * re;
 }
 
-// m [rows][alen][n]: frames a0 .. a0 + alen moved by (dy, dx), as the sinogram
-// chunk the filter and back-projection read; frame a0 is coef's frame c0. With dmx/dmy non-null, also
-// dm/d dx and dm/d dy there (0 where minus_log clamps).
-static __global__ void move_ker(float *m, float *dmx, float *dmy, const float *coef,
-                                const float *dy, const float *dx, int a0, int c0, int alen, int rows,
-                                int n)
+// m [rows][alen][n]: −log of the frames `s` [alen][h][w] holds shifted by the
+// fraction of (dy, dx), read at their whole pixels, as the sinogram chunk the
+// filter and back-projection read. With `ds` (s's derivative over a shift),
+// instead m's derivative over that shift (0 where minus_log clamps).
+static __global__ void gather_ker(float *m, const float *s, const float *ds, const float *dy,
+                                  const float *dx, int alen, int rows, int n, int h, int w)
 {
     int j = blockDim.x * blockIdx.x + threadIdx.x;
     int i = blockDim.y * blockIdx.y + threadIdx.y;
     int t = blockIdx.z;
     if (j >= n || i >= rows)
         return;
-    int h = rows + 2 * SPLINE_PAD, w = n + 2 * SPLINE_PAD;
-    double cy = (rows - 1) / 2.0, cx = (n - 1) / 2.0;
-    // move_frames' position, then spline_at's padding offset.
-    double r = ((double)i + (double)dy[a0 + t] - cy) + cy + SPLINE_PAD;
-    double c = ((double)j + (double)dx[a0 + t] - cx) + cx + SPLINE_PAD;
-    double fr = floor(r), fc = floor(c);
-    float wr[4], wc[4], dwr[4], dwc[4];
-    bspline_w((float)(r - fr), wr);
-    bspline_w((float)(c - fc), wc);
-    int cols[4];
-#pragma unroll
-    for (int k = 0; k < 4; k++)
-        cols[k] = min(max((int)fc - 1 + k, 0), w - 1);
-    const float *cf = coef + (size_t)(c0 + t) * h * w;
-    bool grad = dmx != nullptr;
-    if (grad)
-    {
-        bspline_dw((float)(r - fr), dwr);
-        bspline_dw((float)(c - fc), dwc);
-    }
-    float s = 0.0f, sx = 0.0f, sy = 0.0f;
-#pragma unroll
-    for (int k = 0; k < 4; k++)
-    {
-        const float *row = cf + (size_t)min(max((int)fr - 1 + k, 0), h - 1) * w;
-        float v = wc[0] * row[cols[0]] + wc[1] * row[cols[1]] + wc[2] * row[cols[2]] +
-                  wc[3] * row[cols[3]];
-        s += wr[k] * v;
-        if (grad)
-        {
-            sx += wr[k] * (dwc[0] * row[cols[0]] + dwc[1] * row[cols[1]] +
-                           dwc[2] * row[cols[2]] + dwc[3] * row[cols[3]]);
-            sy += dwr[k] * v;
-        }
-    }
+    int r = min(max(i + (int)rintf(dy[t]), 0), rows - 1);
+    int c = min(max(j + (int)rintf(dx[t]), 0), n - 1);
+    size_t at = ((size_t)t * h + r) * w + c;
+    float v = s[at];
     // minus_log
-    float out = -logf(fmaxf(s, 1e-6f));
+    float out = -logf(fmaxf(v, 1e-6f));
     bool ok = isfinite(out);
     size_t o = ((size_t)i * alen + t) * n + j;
-    m[o] = ok ? out : 0.0f;
-    if (grad)
-    {
-        bool live = ok && s > 1e-6f;
-        dmx[o] = live ? -sx / s : 0.0f;
-        dmy[o] = live ? -sy / s : 0.0f;
-    }
+    if (ds == nullptr)
+        m[o] = ok ? out : 0.0f;
+    else
+        m[o] = ok && v > 1e-6f ? -ds[at] / v : 0.0f;
 }
+
+// The spectra of `alen` frames of one period h × w, there and back.
+struct bf_mover
+{
+    cufftHandle fwd, inv;
+    bool fwd_ok = false, inv_ok = false, valid = false;
+    int alen, h, w;
+
+    bf_mover(int alen, int h, int w) : alen(alen), h(h), w(w)
+    {
+        if (cufftCreate(&fwd) != CUFFT_SUCCESS)
+            return;
+        fwd_ok = true;
+        if (cufftCreate(&inv) != CUFFT_SUCCESS)
+            return;
+        inv_ok = true;
+        long long dims[2] = {h, w};
+        long long real[2] = {h, w}, half[2] = {h, w / 2 + 1};
+        size_t work = 0;
+        if (cufftXtMakePlanMany(fwd, 2, dims, real, 1, (long long)h * w, CUDA_R_32F, half, 1,
+                                (long long)h * (w / 2 + 1), CUDA_C_32F, alen, &work,
+                                CUDA_C_32F) != CUFFT_SUCCESS)
+            return;
+        if (cufftXtMakePlanMany(inv, 2, dims, half, 1, (long long)h * (w / 2 + 1), CUDA_C_32F, real, 1,
+                                (long long)h * w, CUDA_R_32F, alen, &work, CUDA_C_32F) != CUFFT_SUCCESS)
+            return;
+        valid = true;
+    }
+
+    ~bf_mover()
+    {
+        if (fwd_ok)
+            cufftDestroy(fwd);
+        if (inv_ok)
+            cufftDestroy(inv);
+    }
+};
 
 // Sum `s` over the block into one atomicAdd on `out`.
 static __device__ __forceinline__ void block_add(double *out, double s)
@@ -230,16 +264,55 @@ static __global__ void framedot3_ker(double *out, const float *r, const float *h
     }
 }
 
-// See move_ker; dmx/dmy both null for the frames alone. Returns cudaGetLastError().
-extern "C" int tomoxide_bf_move(void *m, void *dmx, void *dmy, const void *coef, const float *dy,
-                                const float *dx, int a0, int c0, int alen, int rows, int n,
-                                void *stream)
+// A mover of `alen` frames of one period h × w; null when cuFFT has no room.
+extern "C" void *tomoxide_bf_mover_new(int alen, int h, int w)
 {
+    bf_mover *mv = new bf_mover(alen, h, w);
+    if (!mv->valid)
+    {
+        delete mv;
+        return nullptr;
+    }
+    return mv;
+}
+
+extern "C" void tomoxide_bf_mover_free(void *mover) { delete (bf_mover *)mover; }
+
+// m [rows][alen][n]: the mover's `alen` frames in `frames` ([alen][h][w],
+// periodic exp(−p)) moved by their (dy, dx) and −log taken; with dmx/dmy
+// non-null, also m's derivative over dx and over dy. `spec` and `work` are
+// [alen][h][w/2+1] complex scratch, `s` and `ds` [alen][h][w] real scratch.
+// Returns 0 once queued, −2 if cuFFT refused a transform, else
+// cudaGetLastError().
+extern "C" int tomoxide_bf_move(void *mover, void *m, void *dmx, void *dmy, const void *frames,
+                                const float *dy, const float *dx, int rows, int n, void *spec,
+                                void *work, void *s, void *ds, void *stream)
+{
+    bf_mover *mv = (bf_mover *)mover;
+    cudaStream_t st = (cudaStream_t)stream;
+    int alen = mv->alen, h = mv->h, w = mv->w;
+    if (cufftSetStream(mv->fwd, st) != CUFFT_SUCCESS ||
+        cufftSetStream(mv->inv, st) != CUFFT_SUCCESS)
+        return -2;
+    if (cufftXtExec(mv->fwd, (void *)frames, spec, CUFFT_FORWARD) != CUFFT_SUCCESS)
+        return -2;
     dim3 block(32, 8, 1);
+    dim3 fgrid((unsigned)((w / 2 + 1 + 31) / 32), (unsigned)((h + 7) / 8), (unsigned)alen);
     dim3 grid((unsigned)((n + 31) / 32), (unsigned)((rows + 7) / 8), (unsigned)alen);
-    move_ker<<<grid, block, 0, (cudaStream_t)stream>>>((float *)m, (float *)dmx, (float *)dmy,
-                                                        (const float *)coef, dy, dx, a0, c0, alen,
-                                                        rows, n);
+    float *outs[3] = {(float *)m, (float *)dmx, (float *)dmy};
+    for (int by = 0; by < 3; by++)
+    {
+        if (outs[by] == nullptr)
+            continue;
+        // The inverse transform overwrites its input.
+        phase_ker<<<fgrid, block, 0, st>>>((float2 *)work, (const float2 *)spec, dy, dx, h, w, by);
+        float *real = by == 0 ? (float *)s : (float *)ds;
+        if (cufftXtExec(mv->inv, work, real, CUFFT_INVERSE) != CUFFT_SUCCESS)
+            return -2;
+        gather_ker<<<grid, block, 0, st>>>(outs[by], (const float *)s,
+                                            by == 0 ? nullptr : (const float *)ds, dy, dx, alen,
+                                            rows, n, h, w);
+    }
     return (int)cudaGetLastError();
 }
 

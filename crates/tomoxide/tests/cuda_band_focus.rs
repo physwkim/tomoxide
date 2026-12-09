@@ -3,6 +3,7 @@
 //! that band as `move_frames` and `recon::recon` make it, chunked or not, its
 //! gradient is the profile mean's derivative by every shift and the centre,
 //! and `band` is that band.
+//! A shift costs a noisy stack no focus by its fraction of a pixel.
 //!
 //! Own test binary (touches CUDA device state and sets
 //! `TOMOXIDE_CUDA_MAX_FREE_BYTES`) per the suite convention.
@@ -147,7 +148,7 @@ fn band_focus_profile_is_the_moved_linerec_band() {
     assert!(d < 1e-4, "single-chunk profile differs by {d:e} of peak");
 
     // 61 angles in chunks of at most two: 30 of two and one of one.
-    std::env::set_var("TOMOXIDE_CUDA_MAX_FREE_BYTES", "500000");
+    std::env::set_var("TOMOXIDE_CUDA_MAX_FREE_BYTES", "1200000");
     let many = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, DEVICE);
     std::env::remove_var("TOMOXIDE_CUDA_MAX_FREE_BYTES");
     let mut many = many.unwrap();
@@ -184,7 +185,7 @@ fn band_focus_host_frames_score_as_device_frames() {
     let want_band = device.band(&dy, &dx, center).unwrap();
 
     let one = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, host).unwrap();
-    std::env::set_var("TOMOXIDE_CUDA_MAX_FREE_BYTES", "500000");
+    std::env::set_var("TOMOXIDE_CUDA_MAX_FREE_BYTES", "1200000");
     let many = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, host);
     std::env::remove_var("TOMOXIDE_CUDA_MAX_FREE_BYTES");
     for (name, mut bf) in [("one chunk", one), ("chunked", many.unwrap())] {
@@ -283,4 +284,37 @@ fn band_focus_refuses_bad_shapes() {
     assert!(bf.profile(&dy[1..], &dx, N as f32 / 2.0).is_err());
     assert!(bf.gradient(&dy, &dx[1..], N as f32 / 2.0).is_err());
     assert!(bf.band(&dy[1..], &dx, N as f32 / 2.0).is_err());
+}
+
+/// Moving every frame of a noisy stack sideways by the same amount, and the
+/// centre with it, is the same reconstruction moved: the score stays where it
+/// was whatever the amount's fraction of a pixel, as no fraction blurs the
+/// noise.
+#[test]
+fn band_focus_of_noise_does_not_depend_on_the_fraction_of_a_common_shift() {
+    let Some(cudab) = cuda_or_skip() else { return };
+    let (mut proj, theta, depth) = frames(&cudab);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for v in proj.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *v += 0.05 * ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5);
+    }
+    let center = N as f32 / 2.0 + 3.5;
+    let z = (depth / 4, 3 * depth / 4);
+    let mut bf = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, DEVICE).unwrap();
+    let mut score = |d: f32| {
+        let dx = vec![d; NPROJ];
+        mean(&bf.profile(&vec![0.0; NPROJ], &dx, center - d).unwrap())
+    };
+    let still = score(0.0);
+    for d in [0.25f32, 0.5, 1.0] {
+        let rel = score(d) / still - 1.0;
+        eprintln!("common dx {d}: {rel:+.3e}");
+        assert!(
+            rel.abs() < 2e-3,
+            "a common shift of {d} changes the score by {rel:e}"
+        );
+    }
 }

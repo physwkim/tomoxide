@@ -259,24 +259,31 @@ unsafe extern "C" {
     ) -> i32;
 
     // --- band focus (bandfocus.cu) ---
-    /// `m` `[rows, alen, n]`: frames `a0 .. a0 + alen` of the stack whose
-    /// spline coefficients `coef` holds (`[nproj, rows + 24, n + 24]`), moved
-    /// by `dy`/`dx` (device, `[nproj]`) as `PreppedStack::moved` moves them at
-    /// roll 0. With `dmx`/`dmy` non-null, also `m`'s derivative over `dx` and
-    /// over `dy`.
+    /// A mover of `alen` frames of one period `h × w`; null when cuFFT has no
+    /// room for its plans.
+    pub fn tomoxide_bf_mover_new(alen: i32, h: i32, w: i32) -> *mut c_void;
+    pub fn tomoxide_bf_mover_free(mover: *mut c_void);
+    /// `m` `[rows, alen, n]`: the mover's `alen` frames in `frames`
+    /// (`[alen, h, w]`, `exp(−p)` made periodic), moved by their `dy`/`dx`
+    /// (device, `[alen]`) as `PreppedStack::moved` moves them at roll 0. With
+    /// `dmx`/`dmy` non-null, also `m`'s derivative over `dx` and over `dy`.
+    /// `spec` and `work` are `[alen, h, w/2 + 1]` complex scratch, `s` and
+    /// `ds` `[alen, h, w]` real scratch.
     #[must_use]
     pub fn tomoxide_bf_move(
+        mover: *mut c_void,
         m: *mut c_void,
         dmx: *mut c_void,
         dmy: *mut c_void,
-        coef: *const c_void,
+        frames: *const c_void,
         dy: *const f32,
         dx: *const f32,
-        a0: i32,
-        c0: i32,
-        alen: i32,
         rows: i32,
         n: i32,
+        spec: *mut c_void,
+        work: *mut c_void,
+        s: *mut c_void,
+        ds: *mut c_void,
         stream: *mut c_void,
     ) -> i32;
     /// `prof` `[nb]` (pre-zeroed f64) += each slice of `v` `[nb, n, n]`'s
