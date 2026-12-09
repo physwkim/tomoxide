@@ -292,7 +292,7 @@ iterations.
   noise the later TV must undo). FBP-seeding helps SIRT but **not** TV (TV's prior
   dominates its initial guess).
 - **Per-stage iterations:** `--algorithm fbp,sirt:30,tv:10` gives each iterative
-  stage its own budget (see [`ALGORITHMS.md`](ALGORITHMS.md) and the README).
+  stage its own budget (see [`ALGORITHMS.md`](ALGORITHMS.md) and [`CLI.md`](CLI.md)).
 
 ---
 
