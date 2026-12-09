@@ -2006,6 +2006,7 @@ dependencies = [
  "thiserror",
  "tiff",
  "toml",
+ "tomoxide-dxchange",
  "wgpu",
  "xraylib",
 ]
@@ -2022,6 +2023,13 @@ dependencies = [
  "serde",
  "toml",
  "tomoxide",
+]
+
+[[package]]
+name = "tomoxide-dxchange"
+version = "0.15.0"
+dependencies = [
+ "rust-hdf5",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Context};
 use clap::{Parser, Subcommand};
+use tomoxide::io::beamline::Format;
 use tomoxide::io::DatasetReader;
 use tomoxide::Algorithm;
 use tomoxide::Center;
@@ -113,6 +114,8 @@ enum Command {
         /// distortion before aligning. Needs the `distortion` feature.
         #[arg(long)]
         distortion_file: Option<PathBuf>,
+        #[command(flatten)]
+        format: FormatArgs,
     },
     /// Full in-memory reconstruction.
     Recon {
@@ -176,6 +179,125 @@ enum Command {
         #[command(flatten)]
         distortion: DistortionArgs,
     },
+}
+
+/// How the input is laid out when it is not a DXchange file: `recon`,
+/// `recon_steps` and `align` then read another beamline's scan where it lies.
+#[derive(clap::Args, Debug)]
+#[command(rename_all = "snake_case")]
+struct FormatArgs {
+    /// The beamline format of the input, named as dxchange's reader of it
+    /// (als_832, als_832h5, anka_topotomo, aps_1id, aps_2bm, aps_5bm, aps_7bm,
+    /// aps_13bm, aps_32id, aps_tomoscan_hdf5, aus_microct, diamond_l12,
+    /// elettra_syrmep, lnls_imx, nexus, nsls2_fxi18_h5, petraIII_p05,
+    /// sesame_beats, sls_tomcat). The input is then that format's file,
+    /// folder, or (als_832, aps_1id, sls_tomcat) file name without index and
+    /// extension. Omit for a DXchange file (or the config's `file_format`).
+    #[arg(long)]
+    format: Option<String>,
+    /// First projection's angle in DEGREES, with `--last_deg`: needed by a
+    /// format whose files state no angles, refused by one that states them.
+    #[arg(long, allow_hyphen_values = true)]
+    first_deg: Option<f64>,
+    /// Last projection's angle in DEGREES.
+    #[arg(long, allow_hyphen_values = true)]
+    last_deg: Option<f64>,
+    /// File numbers of the projections to read, `N` or `A:B` (B excluded),
+    /// comma-separated [default: the format's own, or every file there].
+    #[arg(long, value_parser = parse_indices)]
+    ind_tomo: Option<Indices>,
+    /// File numbers of the flat fields to read (TIFF folder formats).
+    #[arg(long, value_parser = parse_indices)]
+    ind_flat: Option<Indices>,
+    /// File numbers of the dark fields to read (TIFF folder formats).
+    #[arg(long, value_parser = parse_indices)]
+    ind_dark: Option<Indices>,
+    /// APS tomoscan formats: read `/exchange<N>` in place of `/exchange`.
+    #[arg(long)]
+    exchange_rank: Option<usize>,
+    /// aps_1id: the layer of the scan log to read [default: 0].
+    #[arg(long)]
+    layer: Option<usize>,
+    /// nexus: the group holding `data` and `rotation_angle`
+    /// [default: /entry1/tomo_entry/data].
+    #[arg(long)]
+    data_path: Option<String>,
+    /// nexus: the dataset saying what each frame is
+    /// [default: /entry1/instrument/image_key/image_key].
+    #[arg(long)]
+    image_key_path: Option<String>,
+}
+
+/// A list of file numbers, as one command-line value.
+#[derive(Clone, Debug)]
+struct Indices(Vec<usize>);
+
+fn parse_indices(s: &str) -> Result<Indices, String> {
+    let number = |t: &str| t.trim().parse::<usize>().map_err(|e| format!("`{t}`: {e}"));
+    let mut out = Vec::new();
+    for item in s.split(',') {
+        match item.split_once(':') {
+            Some((a, b)) => out.extend(number(a)?..number(b)?),
+            None => out.push(number(item)?),
+        }
+    }
+    Ok(Indices(out))
+}
+
+impl FormatArgs {
+    /// Overrides the config's layout keys with the flags given.
+    fn apply(&self, cfg: &mut Config) {
+        let numbers = |i: &Option<Indices>| i.as_ref().map(|i| i.0.clone());
+        for (slot, flag) in [
+            (&mut cfg.ind_tomo, &self.ind_tomo),
+            (&mut cfg.ind_flat, &self.ind_flat),
+            (&mut cfg.ind_dark, &self.ind_dark),
+        ] {
+            set(slot, numbers(flag).map(Some));
+        }
+        set(&mut cfg.file_format, self.format.clone().map(Some));
+        set(&mut cfg.first_deg, self.first_deg.map(Some));
+        set(&mut cfg.last_deg, self.last_deg.map(Some));
+        set(&mut cfg.exchange_rank, self.exchange_rank.map(Some));
+        set(&mut cfg.layer, self.layer.map(Some));
+        set(&mut cfg.data_path, self.data_path.clone().map(Some));
+        set(
+            &mut cfg.image_key_path,
+            self.image_key_path.clone().map(Some),
+        );
+    }
+
+    /// The flags that hand `format` to a child process.
+    fn pass(cmd: &mut std::process::Command, format: &Format) {
+        let list = |v: &[usize]| v.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+        let given = &format.given;
+        cmd.arg("--format").arg(&format.name);
+        for (flag, deg) in [
+            ("--first_deg", format.first_deg),
+            ("--last_deg", format.last_deg),
+        ] {
+            if let Some(deg) = deg {
+                cmd.arg(format!("{flag}={deg}"));
+            }
+        }
+        for (flag, ind) in [
+            ("--ind_tomo", &given.ind_tomo),
+            ("--ind_flat", &given.ind_flat),
+            ("--ind_dark", &given.ind_dark),
+        ] {
+            if let Some(ind) = ind {
+                cmd.arg(flag).arg(list(ind));
+            }
+        }
+        cmd.arg("--exchange_rank")
+            .arg(given.exchange_rank.to_string())
+            .arg("--layer")
+            .arg(given.layer.to_string())
+            .arg("--data_path")
+            .arg(&given.data_path)
+            .arg("--image_key_path")
+            .arg(&given.image_key_path);
+    }
 }
 
 /// The lens-distortion model `recon`, `recon_steps` and `tune_chunk` read through.
@@ -288,6 +410,8 @@ struct CommonRecon {
     retrieve_phase: Option<String>,
     #[command(flatten)]
     distortion: DistortionArgs,
+    #[command(flatten)]
+    format: FormatArgs,
     /// Iterations for iterative algorithms (sirt/mlem/osem/… ). Ignored by the
     /// analytic methods. In a chain this is the default per stage; a stage's
     /// own `name:iters` suffix (see `--algorithm`) overrides it.
@@ -433,12 +557,18 @@ struct ReconPlan {
     stripe_str: String,
     phase_str: String,
     distortion: Option<tomoxide::params::DistortionModel>,
+    /// How the input is laid out; `None`: a DXchange file.
+    format: Option<Format>,
 }
 
 impl ReconPlan {
     /// The dataset reader, lens distortion corrected if the plan has a model.
     fn open(&self, file: &Path) -> tomoxide::Result<Box<dyn tomoxide::io::DatasetReader>> {
-        tomoxide::prep::distortion::open(&file.to_string_lossy(), self.distortion.as_ref())
+        tomoxide::prep::distortion::open(
+            &file.to_string_lossy(),
+            self.format.as_ref(),
+            self.distortion.as_ref(),
+        )
     }
 }
 
@@ -551,6 +681,7 @@ fn resolve(c: &CommonRecon) -> anyhow::Result<(ReconPlan, Config)> {
     set(&mut cfg.remove_stripe_method, c.remove_stripe.clone());
     set(&mut cfg.retrieve_phase_method, c.retrieve_phase.clone());
     c.distortion.apply(&mut cfg)?;
+    c.format.apply(&mut cfg);
     set(&mut cfg.fw_sigma, c.fw_sigma);
     set(&mut cfg.fw_level, c.fw_level);
     set(&mut cfg.ti_nblock, c.ti_nblock);
@@ -609,6 +740,7 @@ fn resolve(c: &CommonRecon) -> anyhow::Result<(ReconPlan, Config)> {
             stripe_str,
             phase_str,
             distortion: cfg.distortion()?,
+            format: cfg.format()?,
         },
         cfg,
     ))
@@ -751,6 +883,7 @@ fn run_align(
     focus_z: Option<(usize, usize)>,
     force: bool,
     distortion: Option<&tomoxide::params::DistortionModel>,
+    format: Option<&Format>,
 ) -> anyhow::Result<()> {
     use tomoxide::align::{grid, PreppedStack};
     use tomoxide::recon::center::SampleBand;
@@ -769,7 +902,7 @@ fn run_align(
     // `--slice`), so unlike before it is meaningful without a tilt scan.
 
     let engine = Engine::new(backend_kind)?;
-    let mut reader = tomoxide::prep::distortion::open(&file.to_string_lossy(), distortion)?;
+    let mut reader = tomoxide::prep::distortion::open(&file.to_string_lossy(), format, distortion)?;
     let st = PreppedStack::from_reader(engine.backend(), file, reader.as_mut())?;
     drop(reader);
 
@@ -1008,6 +1141,7 @@ fn main() -> anyhow::Result<()> {
             focus_z,
             force,
             distortion_file,
+            format,
         } => {
             let distortion = distortion_file
                 .as_deref()
@@ -1028,6 +1162,12 @@ fn main() -> anyhow::Result<()> {
                 focus_z,
                 force,
                 distortion.as_ref(),
+                {
+                    let mut cfg = Config::default();
+                    format.apply(&mut cfg);
+                    cfg.format()?
+                }
+                .as_ref(),
             )?;
         }
         Command::Recon {
@@ -1162,6 +1302,7 @@ fn main() -> anyhow::Result<()> {
                         end_row,
                         plan.prep,
                         plan.distortion.clone(),
+                        plan.format.clone(),
                         common.progress_json,
                         &engine,
                     )?;
@@ -1286,6 +1427,7 @@ fn main() -> anyhow::Result<()> {
                 None,
                 plan.prep,
                 plan.distortion.clone(),
+                plan.format.clone(),
                 common.progress_json,
                 &engine,
             )?;
@@ -1408,13 +1550,14 @@ fn run_pipelined(
     end_row: Option<usize>,
     prep: PrepOptions,
     distortion: Option<tomoxide::params::DistortionModel>,
+    format: Option<Format>,
     progress_json: bool,
     engine: &Engine,
 ) -> anyhow::Result<()> {
     let path = file.to_string_lossy().into_owned();
     // Probe geometry from a short-lived reader open (metadata only); the pipeline
     // builds its own reader on the reader thread.
-    let mut probe = tomoxide::prep::distortion::open(&path, distortion.as_ref())?;
+    let mut probe = tomoxide::prep::distortion::open(&path, format.as_ref(), distortion.as_ref())?;
     let geom = geometry_from_reader(probe.as_mut(), center)?;
     drop(probe);
     let read_path = path;
@@ -1426,7 +1569,7 @@ fn run_pipelined(
     tomoxide::ReconSteps::new(chunk).run_streaming_pipelined_range(
         z_start,
         z_end,
-        move || tomoxide::prep::distortion::open(&read_path, distortion.as_ref()),
+        move || tomoxide::prep::distortion::open(&read_path, format.as_ref(), distortion.as_ref()),
         move || {
             tomoxide::io::create_writer(&write_path, save_format)
                 .map(|w| maybe_progress(w, progress_json))
@@ -1601,6 +1744,9 @@ fn run_sharded_subprocesses(
         }
         if let Some(model) = &plan.distortion {
             DistortionArgs::pass(&mut cmd, model);
+        }
+        if let Some(format) = &plan.format {
+            FormatArgs::pass(&mut cmd, format);
         }
         // Likewise only the selected phase method's physics.
         let physics = |cmd: &mut std::process::Command, px: f32, dist: f32, energy: f32| {
@@ -1856,7 +2002,7 @@ fn tune_chunk(
     engine: &Engine,
 ) -> anyhow::Result<()> {
     // The corrected sizes: what `recon` with this model matches the cache on.
-    let mut probe = tomoxide::prep::distortion::open(&file.to_string_lossy(), distortion)?;
+    let mut probe = tomoxide::prep::distortion::open(&file.to_string_lossy(), None, distortion)?;
     let (nproj, nz, nx, _nflat, _ndark) = probe.read_sizes()?;
     drop(probe);
     let gpu = tomoxide::cuda::device_name().unwrap_or_else(|| "unknown".into());
@@ -2117,6 +2263,50 @@ mod tests {
     }
 
     use super::*;
+
+    /// The flags a shard is started with state the format it was read as.
+    #[test]
+    fn a_format_passed_to_a_child_is_the_one_given() {
+        let args = [
+            "tomoxide",
+            "recon",
+            "scan",
+            "--format",
+            "nexus",
+            "--first_deg=-90",
+            "--last_deg=90",
+            "--ind_tomo",
+            "0:3,7",
+            "--ind_flat",
+            "2",
+            "--exchange_rank",
+            "3",
+            "--layer",
+            "1",
+            "--data_path",
+            "/entry/data",
+            "--image_key_path",
+            "/entry/key",
+        ];
+        let format_of = |args: Vec<String>| match Cli::try_parse_from(args).unwrap().command {
+            Command::Recon { common, .. } => {
+                let mut cfg = Config::default();
+                common.format.apply(&mut cfg);
+                cfg.format().unwrap().unwrap()
+            }
+            _ => unreachable!(),
+        };
+        let given = format_of(args.map(String::from).to_vec());
+        assert_eq!(given.given.ind_tomo, Some(vec![0, 1, 2, 7]));
+        assert_eq!((given.first_deg, given.last_deg), (Some(-90.0), Some(90.0)));
+        let mut cmd = std::process::Command::new("tomoxide");
+        cmd.args(["recon", "scan"]);
+        FormatArgs::pass(&mut cmd, &given);
+        let child = std::iter::once("tomoxide".to_string())
+            .chain(cmd.get_args().map(|a| a.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(format_of(child), given);
+    }
 
     #[test]
     fn chain_stage_uses_default_iters_without_suffix() {

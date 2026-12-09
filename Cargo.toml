@@ -12,6 +12,7 @@ resolver = "2"
 members = [
     "crates/tomoxide",
     "crates/tomoxide-cli",
+    "crates/tomoxide-dxchange",
 ]
 # The GUI lives in the repo but OUTSIDE this workspace (own [workspace], own
 # lock): it depends on rsplot (edition 2024, rust 1.92), and cargo parses every
@@ -33,6 +34,8 @@ description = "GPU/CPU tomographic reconstruction toolkit (tomopy + tomocupy, in
 [workspace.dependencies]
 # --- the single library crate (used by the CLI binary) ---
 tomoxide = { path = "crates/tomoxide", version = "0.15.0" }
+# Where each beamline's scan keeps its frames (the layouts dxchange reads).
+tomoxide-dxchange = { path = "crates/tomoxide-dxchange", version = "0.15.0" }
 
 # --- x-ray physics (beam hardening; optional, pulled only by the
 # `beam-hardening` feature). From crates.io so the workspace is self-contained

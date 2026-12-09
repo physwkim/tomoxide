@@ -7,7 +7,8 @@
 //! `filter_name`/`remove_stripe_method`/`retrieve_phase_method`/`num_iter`/
 //! `nsino_per_chunk`/`save_format`; any explicit CLI flag overrides its config
 //! value. `file_name` is informational — the input file is passed positionally
-//! on the command line. Stripe/phase methods are selected by name; their
+//! on the command line; `file_format` and its keys say how that input is laid
+//! out when it is not a DXchange file. Stripe/phase methods are selected by name; their
 //! per-method parameters (`fw_*`/`ti_*`/`sf_*`/`vo_*` and the phase physics
 //! `pixel_size`/`propagation_distance`/`energy`/`alpha`/`db`/`w`) live here too
 //! and are equally overridable by the matching CLI flag. Only the selected
@@ -16,6 +17,7 @@
 //! CLI.
 
 use crate::error::{Error, Result};
+use crate::io::beamline::Format;
 use crate::params::{Algorithm, DistortionModel, PhaseMethod, ReconParams, StripeMethod};
 use crate::pipeline::PrepOptions;
 use serde::{Deserialize, Serialize};
@@ -25,8 +27,29 @@ use std::path::Path;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Input DXchange HDF5 file.
+    /// Input DXchange HDF5 file, or the scan `file_format` names.
     pub file_name: String,
+    /// The beamline format of the input when it is not a DXchange file: one
+    /// of [`FORMATS`](crate::io::beamline::FORMATS). The input is then that
+    /// format's file, folder or file-name prefix, read where it lies.
+    pub file_format: Option<String>,
+    /// The first and last projection's angles in degrees, for a
+    /// `file_format` whose files state none.
+    pub first_deg: Option<f64>,
+    pub last_deg: Option<f64>,
+    /// File numbers of the projections, flats and darks to read; `None` ⇒
+    /// the format's own, or every file there.
+    pub ind_tomo: Option<Vec<usize>>,
+    pub ind_flat: Option<Vec<usize>>,
+    pub ind_dark: Option<Vec<usize>>,
+    /// APS tomoscan formats: read `/exchange<N>` in place of `/exchange`.
+    pub exchange_rank: Option<usize>,
+    /// `aps_1id`: the layer of the scan log to read.
+    pub layer: Option<usize>,
+    /// `nexus`: the group holding `data` and `rotation_angle`.
+    pub data_path: Option<String>,
+    /// `nexus`: the dataset saying what each frame is.
+    pub image_key_path: Option<String>,
     /// Backend: `auto` | `cpu` | `cuda` | `wgpu`.
     pub backend: String,
     /// Reconstruction algorithm (e.g. `fbp`, `gridrec`, `fourierrec`, `sirt`).
@@ -151,6 +174,16 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             file_name: String::new(),
+            file_format: None,
+            first_deg: None,
+            last_deg: None,
+            ind_tomo: None,
+            ind_flat: None,
+            ind_dark: None,
+            exchange_rank: None,
+            layer: None,
+            data_path: None,
+            image_key_path: None,
             backend: "auto".into(),
             algorithm: "fbp".into(),
             filter_name: "parzen".into(),
@@ -353,6 +386,61 @@ impl Config {
         })
     }
 
+    /// How the input is laid out; `None` ⇒ a DXchange file, which takes
+    /// none of the other layout keys.
+    pub fn format(&self) -> Result<Option<Format>> {
+        let Some(name) = self.file_format.as_deref().filter(|n| !n.is_empty()) else {
+            let stray = [
+                ("first_deg", self.first_deg.is_some()),
+                ("last_deg", self.last_deg.is_some()),
+                ("ind_tomo", self.ind_tomo.is_some()),
+                ("ind_flat", self.ind_flat.is_some()),
+                ("ind_dark", self.ind_dark.is_some()),
+                ("exchange_rank", self.exchange_rank.is_some()),
+                ("layer", self.layer.is_some()),
+                ("data_path", self.data_path.is_some()),
+                ("image_key_path", self.image_key_path.is_some()),
+            ];
+            return match stray.iter().find(|(_, given)| *given) {
+                Some((key, _)) => Err(Error::InvalidParam(format!(
+                    "{key} is for a file_format: a DXchange file states its own"
+                ))),
+                None => Ok(None),
+            };
+        };
+        let mut format = Format::named(name);
+        (format.first_deg, format.last_deg) = (self.first_deg, self.last_deg);
+        let given = &mut format.given;
+        given.ind_tomo = self.ind_tomo.clone();
+        given.ind_flat = self.ind_flat.clone();
+        given.ind_dark = self.ind_dark.clone();
+        given.exchange_rank = self.exchange_rank.unwrap_or(given.exchange_rank);
+        given.layer = self.layer.unwrap_or(given.layer);
+        if let Some(path) = &self.data_path {
+            given.data_path = path.clone();
+        }
+        if let Some(path) = &self.image_key_path {
+            given.image_key_path = path.clone();
+        }
+        Ok(Some(format))
+    }
+
+    /// States `format` in the layout keys, so [`format`](Self::format) gives
+    /// it back.
+    pub fn set_format(&mut self, format: Option<&Format>) {
+        let given = format.map(|f| &f.given);
+        self.file_format = format.map(|f| f.name.clone());
+        self.first_deg = format.and_then(|f| f.first_deg);
+        self.last_deg = format.and_then(|f| f.last_deg);
+        self.ind_tomo = given.and_then(|g| g.ind_tomo.clone());
+        self.ind_flat = given.and_then(|g| g.ind_flat.clone());
+        self.ind_dark = given.and_then(|g| g.ind_dark.clone());
+        self.exchange_rank = given.map(|g| g.exchange_rank);
+        self.layer = given.map(|g| g.layer);
+        self.data_path = given.map(|g| g.data_path.clone());
+        self.image_key_path = given.map(|g| g.image_key_path.clone());
+    }
+
     /// The lens-distortion model this config names, if any: the coefficient
     /// file, else the inline centre and coefficients (Savu's precedence).
     pub fn distortion(&self) -> Result<Option<DistortionModel>> {
@@ -381,6 +469,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The layout keys make a format only with `file_format`.
+    #[test]
+    fn format_takes_its_keys_only_with_a_name() {
+        let mut c = Config::default();
+        assert_eq!(c.format().unwrap(), None);
+        c.first_deg = Some(0.0);
+        assert!(c.format().unwrap_err().to_string().contains("first_deg"));
+        c.file_format = Some("nexus".into());
+        c.exchange_rank = Some(2);
+        c.ind_tomo = Some(vec![1, 3]);
+        let format = c.format().unwrap().unwrap();
+        assert_eq!(
+            (format.name.as_str(), format.first_deg),
+            ("nexus", Some(0.0))
+        );
+        assert_eq!((format.given.exchange_rank, format.given.layer), (2, 0));
+        assert_eq!(format.given.ind_tomo, Some(vec![1, 3]));
+        assert_eq!(format.given.data_path, "/entry1/tomo_entry/data");
+        // A recipe carries the keys through its file.
+        let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.format().unwrap(), Some(format.clone()));
+        let mut set = Config::default();
+        set.set_format(Some(&format));
+        assert_eq!(set.format().unwrap(), Some(format));
+        set.set_format(None);
+        assert_eq!(set.format().unwrap(), None);
+    }
 
     /// No model without coefficients; inline coefficients need a centre and
     /// carry the crop.

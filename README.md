@@ -32,9 +32,9 @@
 
 ## Workspace layout
 
-Two published crates — the `tomoxide` library (everything — all three backends
-live in it as modules behind `cuda` / `gpu-wgpu` features) and the `tomoxide-cli`
-binary — plus a desktop GUI (`tomoxide-gui`) that lives in the repo but outside
+Three published crates — the `tomoxide` library (everything — all three backends
+live in it as modules behind `cuda` / `gpu-wgpu` features), the `tomoxide-cli`
+binary and `tomoxide-dxchange` (where other beamlines keep a scan's frames) — plus a desktop GUI (`tomoxide-gui`) that lives in the repo but outside
 the Cargo workspace (it targets a newer toolchain, so it is not on crates.io).
 
 ```
@@ -42,6 +42,7 @@ crates/
   tomoxide       library: data model, geometry, the Backend trait, all three
                  backends, reconstruction, preprocessing, I/O, simulation, and
                  the high-level pipelines
+  tomoxide-dxchange  the file layouts of other beamlines' scans (dxchange's readers)
   tomoxide-cli   `tomoxide` command-line front-end (init/status/recon/recon_steps/tune_chunk)
   tomoxide-gui   desktop app (rsplot / egui + wgpu); workspace-excluded, not published
 ```
@@ -117,6 +118,17 @@ cargo run --release -p tomoxide-cli -- recon scan.h5 --algorithm fbp
 The input is a DXchange/HDF5 file (`/exchange/{data,data_white,data_dark,theta}`).
 Flats taken before and after the scan, told apart by `/exchange/theta_white`,
 are blended for each projection by its angle between the two sets.
+
+Another beamline's scan is read where it lies with `--format <NAME>` (config
+`file_format`); the input is then that format's file, folder or file-name
+prefix, as [dxchange](https://github.com/data-exchange/dxchange) takes it:
+`als_832`, `als_832h5`, `anka_topotomo`, `aps_1id`, `aps_2bm`, `aps_5bm`,
+`aps_7bm`, `aps_13bm`, `aps_32id`, `aps_tomoscan_hdf5`, `aus_microct`,
+`diamond_l12`, `elettra_syrmep`, `lnls_imx`, `nexus`, `nsls2_fxi18_h5`,
+`petraIII_p05`, `sesame_beats`, `sls_tomcat`. A format whose files state no angles
+needs `--first_deg` and `--last_deg`; `--ind_tomo`, `--ind_flat` and
+`--ind_dark` (`N` or `A:B`, comma-separated) pick the file numbers where the
+files do not say. `tune_chunk` reads DXchange files only.
 Output is written next to the input as `<name>_rec` — a directory of per-slice
 TIFFs by default, or a single `.h5` / `.zarr` with `--save_format`. Don't have a
 dataset? Generate a synthetic one:
@@ -152,7 +164,7 @@ flag falls back to the `--config` file (if given), then to a built-in default �
 
 | Option | Values / default | Meaning |
 |---|---|---|
-| `<FILE>` | — | Input DXchange HDF5 (positional, required). |
+| `<FILE>` | — | Input DXchange HDF5, or the `--format`'s file, folder or prefix (positional, required). |
 | `--config <F>` | — | TOML config supplying defaults for the options below. |
 | `--algorithm <A>` | default `fbp` | Method, or a **comma-separated chain** (see below). |
 | `--center <C>` | auto-find | Rotation-axis column. |

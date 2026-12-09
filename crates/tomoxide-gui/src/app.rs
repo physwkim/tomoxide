@@ -115,7 +115,9 @@ impl App {
         let worker = crate::worker::Worker::spawn(cc.egui_ctx.clone());
         if let Some(path) = open {
             log.push(format!("opening {} (command line)", path.display()));
-            let _ = worker.jobs.send(crate::worker::Job::OpenDataset(path));
+            let _ = worker
+                .jobs
+                .send(crate::worker::Job::OpenDataset(path, None));
         }
         App {
             mode: start_mode.unwrap_or(Mode::Data),
@@ -321,6 +323,7 @@ impl App {
         let mut recipe = crate::project::Recipe::default();
         if let Some(meta) = &self.meta {
             recipe.config.file_name = meta.path.display().to_string();
+            recipe.config.set_format(meta.format.as_ref());
         }
         if let Err(e) = self.tune.write_config(&mut recipe.config) {
             self.log.push(format!("recipe not saved: {e}"));
@@ -349,18 +352,22 @@ impl App {
         self.tune.apply_config(&recipe.config);
         self.tune.slice = recipe.gui.slice;
         self.log.push(format!("recipe loaded: {}", path.display()));
+        let format = match recipe.config.format() {
+            Ok(format) => format,
+            Err(e) => {
+                self.log.push(format!("FAILED recipe input: {e}"));
+                return;
+            }
+        };
         if !recipe.config.file_name.is_empty()
-            && self
-                .meta
-                .as_ref()
-                .is_none_or(|m| m.path.display().to_string() != recipe.config.file_name)
+            && self.meta.as_ref().is_none_or(|m| {
+                m.path.display().to_string() != recipe.config.file_name || m.format != format
+            })
         {
-            let _ =
-                self.worker
-                    .jobs
-                    .send(crate::worker::Job::OpenDataset(std::path::PathBuf::from(
-                        &recipe.config.file_name,
-                    )));
+            let _ = self.worker.jobs.send(crate::worker::Job::OpenDataset(
+                std::path::PathBuf::from(&recipe.config.file_name),
+                format,
+            ));
         }
     }
 
