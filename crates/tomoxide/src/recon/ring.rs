@@ -13,6 +13,9 @@
 
 use crate::data::Volume;
 use crate::error::Result;
+use crate::io::VolumeWriter;
+use ndarray::Axis;
+use rayon::prelude::*;
 
 /// Azimuthal boundary mode for the polar mean filter (tomopy `int_mode`:
 /// `WRAP` = 0, `REFLECT` = 1).
@@ -423,14 +426,11 @@ pub fn remove_ring(
     let (width, height) = (dx as i32, dy as i32);
     let m_rad = 2 * rwidth + 1;
 
-    for s in 0..dz {
+    // Slices are independent; a volume's worth is filtered in parallel.
+    let slices: Vec<_> = vol.array.axis_iter_mut(Axis(0)).collect();
+    slices.into_par_iter().for_each(|mut slice| {
         // Copy the slice into a contiguous row-major buffer (the C's `image`).
-        let mut image = vec![0.0f32; dy * dx];
-        for r in 0..dy {
-            for c in 0..dx {
-                image[r * dx + c] = vol.array[[s, r, c]];
-            }
-        }
+        let image: Vec<f32> = slice.iter().copied().collect();
 
         let (mut polar, pw, ph) = polar_transform(
             &image, center_x, center_y, width, height, thresh_max, thresh_min,
@@ -438,18 +438,80 @@ pub fn remove_ring(
         // Need at least three radial columns and a defined half-height for the
         // band split and the median wrap; smaller polar grids cannot be filtered.
         if pw < 3 || ph < 2 {
-            continue;
+            return;
         }
         let m_azi = ((ph as f64) / 360.0 * (theta_min as f64)).floor() as i32;
 
         ring_filter(&mut polar, pw, ph, thresh, m_rad, m_azi, int_mode);
         let ring_image = inverse_polar_transform(&polar, pw, ph, center_x, center_y, width, height);
 
-        for r in 0..dy {
-            for c in 0..dx {
-                vol.array[[s, r, c]] = image[r * dx + c] - ring_image[r * dx + c];
-            }
+        for (v, (&i, &r)) in slice.iter_mut().zip(image.iter().zip(&ring_image)) {
+            *v = i - r;
         }
-    }
+    });
     Ok(())
+}
+
+/// Ring removal as a reconstruction option: the [`remove_ring`] settings
+/// minus the centre, which a reconstruction fixes — the rotation axis lands on
+/// pixel `n/2` of every slice whatever the detector centre was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RingParams {
+    /// Largest correction applied; `f32::INFINITY` leaves it unbounded.
+    pub thresh: f32,
+    /// Values are clamped to `[thresh_min, thresh_max]` before filtering.
+    pub thresh_min: f32,
+    pub thresh_max: f32,
+    /// Shortest arc (degrees) treated as a ring.
+    pub theta_min: i32,
+    /// Radial half-width (pixels) of the median filter.
+    pub rwidth: i32,
+}
+
+impl RingParams {
+    /// Filter every slice of `vol` about the reconstruction's axis.
+    pub fn apply(&self, vol: &mut Volume<f32>) -> Result<()> {
+        let (_, ny, nx) = vol.array.dim();
+        remove_ring(
+            vol,
+            nx as f32 / 2.0,
+            ny as f32 / 2.0,
+            self.thresh,
+            self.thresh_min,
+            self.thresh_max,
+            self.theta_min,
+            self.rwidth,
+            RingIntMode::Wrap,
+        )
+    }
+}
+
+/// A [`VolumeWriter`] that removes rings from each chunk on its way to
+/// `inner`, so every reconstruction driver gets the filter from the one
+/// place they all write through.
+pub struct RingWriter {
+    inner: Box<dyn VolumeWriter>,
+    params: RingParams,
+}
+
+impl RingWriter {
+    pub fn new(inner: Box<dyn VolumeWriter>, params: RingParams) -> Self {
+        Self { inner, params }
+    }
+}
+
+impl VolumeWriter for RingWriter {
+    fn reserve(&mut self, total_nz: usize) -> Result<()> {
+        self.inner.reserve(total_nz)
+    }
+
+    fn write_chunk(&mut self, vol: &Volume<f32>, start: usize, end: usize) -> Result<()> {
+        let mut filtered = Volume::new(vol.array.clone());
+        self.params.apply(&mut filtered)?;
+        self.inner.write_chunk(&filtered, start, end)
+    }
+
+    fn finalize(&mut self) -> Result<()> {
+        self.inner.finalize()
+    }
 }

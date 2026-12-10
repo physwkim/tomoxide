@@ -20,6 +20,7 @@ use crate::error::{Error, Result};
 use crate::io::beamline::Format;
 use crate::params::{Algorithm, DistortionModel, PhaseMethod, ReconParams, StripeMethod};
 use crate::pipeline::PrepOptions;
+use crate::recon::ring::RingParams;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -152,6 +153,22 @@ pub struct Config {
     /// `vo-fit` Gaussian smoothing sigma along the projections.
     pub vo_fit_sigma_y: f32,
 
+    // --- Ring removal on the reconstructed slices ---
+    /// Remove ring artefacts from each slice after reconstruction (a polar
+    /// filter about the rotation axis; reaches the partial arcs the sinogram
+    /// stripe filters cannot).
+    pub remove_ring: bool,
+    /// Shortest arc (degrees) treated as a ring.
+    pub ring_theta_min: i32,
+    /// Radial half-width (pixels) of the ring filter's median.
+    pub ring_rwidth: i32,
+    /// Largest correction applied; `None` ⇒ unbounded.
+    pub ring_thresh: Option<f32>,
+    /// Slice values are clamped to this range before filtering; `None` ⇒
+    /// unbounded on that side.
+    pub ring_thresh_min: Option<f32>,
+    pub ring_thresh_max: Option<f32>,
+
     // --- Phase-retrieval physics (used when a phase method is selected) ---
     // Stored as f64 so decimal quantities like `1e-4` serialize cleanly in the
     // template (an f32 field promotes to f64 on write and leaks precision noise,
@@ -227,6 +244,14 @@ impl Default for Config {
             vo_fit_order: 3,
             vo_fit_sigma_x: 5.0,
             vo_fit_sigma_y: 20.0,
+
+            remove_ring: false,
+            // tomopy `remove_ring` defaults.
+            ring_theta_min: 30,
+            ring_rwidth: 30,
+            ring_thresh: None,
+            ring_thresh_min: None,
+            ring_thresh_max: None,
 
             pixel_size: 1e-4,
             propagation_distance: 50.0,
@@ -376,6 +401,26 @@ impl Config {
             ext_pad: self.ext_pad,
             ..Default::default()
         })
+    }
+
+    /// The ring removal this config asks for, `None` when it is off.
+    pub fn ring(&self) -> Result<Option<RingParams>> {
+        if !self.remove_ring {
+            return Ok(None);
+        }
+        if self.ring_theta_min < 1 || self.ring_rwidth < 1 {
+            return Err(Error::InvalidParam(format!(
+                "ring_theta_min ({}) and ring_rwidth ({}) must be at least 1",
+                self.ring_theta_min, self.ring_rwidth
+            )));
+        }
+        Ok(Some(RingParams {
+            thresh: self.ring_thresh.unwrap_or(f32::INFINITY),
+            thresh_min: self.ring_thresh_min.unwrap_or(f32::NEG_INFINITY),
+            thresh_max: self.ring_thresh_max.unwrap_or(f32::INFINITY),
+            theta_min: self.ring_theta_min,
+            rwidth: self.ring_rwidth,
+        }))
     }
 
     /// The stripe and phase prep this config names.
@@ -619,6 +664,35 @@ mod tests {
             ..Config::default()
         };
         assert!(c.phase_method().unwrap_err().to_string().contains("farago"));
+    }
+
+    /// Ring removal is off until asked for; an absent threshold is unbounded,
+    /// and a width the filter cannot use is refused.
+    #[test]
+    fn ring_reads_the_option_and_its_bounds() {
+        assert_eq!(Config::default().ring().unwrap(), None);
+        let c = Config {
+            remove_ring: true,
+            ring_rwidth: 10,
+            ring_thresh_max: Some(0.01),
+            ..Config::default()
+        };
+        assert_eq!(
+            c.ring().unwrap(),
+            Some(RingParams {
+                thresh: f32::INFINITY,
+                thresh_min: f32::NEG_INFINITY,
+                thresh_max: 0.01,
+                theta_min: 30,
+                rwidth: 10,
+            })
+        );
+        let c = Config {
+            remove_ring: true,
+            ring_rwidth: 0,
+            ..Config::default()
+        };
+        assert!(c.ring().unwrap_err().to_string().contains("ring_rwidth"));
     }
 
     /// A recipe's algorithm, params and prep come from its own fields; a
