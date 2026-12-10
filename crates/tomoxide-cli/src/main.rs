@@ -18,6 +18,7 @@ use tomoxide::{
 };
 
 use tomoxide::config::Config;
+use tomoxide::recon::ring::{RingParams, RingWriter};
 
 /// GPU/CPU tomographic reconstruction (tomopy + tomocupy, in Rust).
 #[derive(Parser, Debug)]
@@ -408,6 +409,27 @@ struct CommonRecon {
     /// recon using the physics flags below.
     #[arg(long)]
     retrieve_phase: Option<String>,
+    /// Remove ring artefacts from each reconstructed slice (a polar filter
+    /// about the rotation axis). `--remove_ring` alone enables it;
+    /// `--remove_ring false` disables a config-file setting.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    remove_ring: Option<bool>,
+    /// Ring removal: shortest arc treated as a ring, degrees [default: 30].
+    #[arg(long)]
+    ring_theta_min: Option<i32>,
+    /// Ring removal: radial half-width of the median, pixels [default: 30].
+    #[arg(long)]
+    ring_rwidth: Option<i32>,
+    /// Ring removal: largest correction applied [default: unbounded].
+    #[arg(long, allow_hyphen_values = true)]
+    ring_thresh: Option<f32>,
+    /// Ring removal: slice values are clamped to
+    /// `[ring_thresh_min, ring_thresh_max]` before filtering [default:
+    /// unbounded].
+    #[arg(long, allow_hyphen_values = true)]
+    ring_thresh_min: Option<f32>,
+    #[arg(long, allow_hyphen_values = true)]
+    ring_thresh_max: Option<f32>,
     #[command(flatten)]
     distortion: DistortionArgs,
     #[command(flatten)]
@@ -554,6 +576,8 @@ struct ReconPlan {
     /// stage's.
     params: ReconParams,
     prep: PrepOptions,
+    /// Ring removal on the reconstructed slices; `None`: off.
+    ring: Option<RingParams>,
     stripe_str: String,
     phase_str: String,
     distortion: Option<tomoxide::params::DistortionModel>,
@@ -680,6 +704,12 @@ fn resolve(c: &CommonRecon) -> anyhow::Result<(ReconPlan, Config)> {
     set(&mut cfg.ext_pad, c.ext_pad);
     set(&mut cfg.remove_stripe_method, c.remove_stripe.clone());
     set(&mut cfg.retrieve_phase_method, c.retrieve_phase.clone());
+    set(&mut cfg.remove_ring, c.remove_ring);
+    set(&mut cfg.ring_theta_min, c.ring_theta_min);
+    set(&mut cfg.ring_rwidth, c.ring_rwidth);
+    cfg.ring_thresh = c.ring_thresh.or(cfg.ring_thresh);
+    cfg.ring_thresh_min = c.ring_thresh_min.or(cfg.ring_thresh_min);
+    cfg.ring_thresh_max = c.ring_thresh_max.or(cfg.ring_thresh_max);
     c.distortion.apply(&mut cfg)?;
     c.format.apply(&mut cfg);
     set(&mut cfg.fw_sigma, c.fw_sigma);
@@ -737,6 +767,7 @@ fn resolve(c: &CommonRecon) -> anyhow::Result<(ReconPlan, Config)> {
             filter_str,
             params,
             prep,
+            ring: cfg.ring()?,
             stripe_str,
             phase_str,
             distortion: cfg.distortion()?,
@@ -1182,6 +1213,12 @@ fn main() -> anyhow::Result<()> {
             let engine = Engine::new(resolve_backend(&backend_flag, &cfg)?)?;
             let file = common.file.clone();
             let lamino_angle = lamino_angle.or(cfg.lamino_angle);
+            if lamino_angle.is_some() && plan.ring.is_some() {
+                return Err(anyhow!(
+                    "remove_ring is not supported with lamino_angle: the ring \
+                     filter has only been validated on tomography slices"
+                ));
+            }
             let dtype = plan.params.dtype;
             let save_format = plan.save_format;
             println!(
@@ -1222,10 +1259,7 @@ fn main() -> anyhow::Result<()> {
                 let sino =
                     tomoxide::prep_band(reader.as_mut(), z0, z1, &plan.prep, engine.backend())?;
                 let vol = reconstruct_chain(&sino, &geom, &plan, lamino_rh, &engine)?;
-                let mut writer = maybe_progress(
-                    tomoxide::io::create_writer(&out, save_format)?,
-                    common.progress_json,
-                );
+                let mut writer = open_writer(&out, save_format, plan.ring, common.progress_json)?;
                 let nz = vol.dims().0;
                 if banded {
                     writer.reserve(nz_total)?;
@@ -1303,6 +1337,7 @@ fn main() -> anyhow::Result<()> {
                         plan.prep,
                         plan.distortion.clone(),
                         plan.format.clone(),
+                        plan.ring,
                         common.progress_json,
                         &engine,
                     )?;
@@ -1332,10 +1367,8 @@ fn main() -> anyhow::Result<()> {
                     // its detector rows); banded is always false for lamino
                     // (row_band rejects it), so tiles map 1:1 to the output rows.
                     let rh = params.lamino_height(nz_total, deg);
-                    let mut writer = maybe_progress(
-                        tomoxide::io::create_writer(&out, save_format)?,
-                        common.progress_json,
-                    );
+                    let mut writer =
+                        open_writer(&out, save_format, plan.ring, common.progress_json)?;
                     writer.reserve(rh)?;
                     tomoxide::reconstruct_lamino_streaming(
                         reader.read_all()?,
@@ -1352,10 +1385,8 @@ fn main() -> anyhow::Result<()> {
                         tomoxide::prep_band(reader.as_mut(), z0, z1, &plan.prep, engine.backend())?;
                     let vol =
                         tomoxide::recon::recon(&sino, &geom, plan.algo, &params, engine.backend())?;
-                    let mut writer = maybe_progress(
-                        tomoxide::io::create_writer(&out, save_format)?,
-                        common.progress_json,
-                    );
+                    let mut writer =
+                        open_writer(&out, save_format, plan.ring, common.progress_json)?;
                     let nz = vol.dims().0;
                     if banded {
                         writer.reserve(nz_total)?;
@@ -1428,6 +1459,7 @@ fn main() -> anyhow::Result<()> {
                 plan.prep,
                 plan.distortion.clone(),
                 plan.format.clone(),
+                plan.ring,
                 common.progress_json,
                 &engine,
             )?;
@@ -1513,6 +1545,21 @@ impl tomoxide::io::VolumeWriter for ProgressJsonWriter {
     }
 }
 
+/// The output writer of a reconstruction: the file writer, behind the ring
+/// filter when the plan asks for one, behind the progress tee when enabled.
+fn open_writer(
+    out: &str,
+    format: tomoxide::io::SaveFormat,
+    ring: Option<RingParams>,
+    progress_json: bool,
+) -> tomoxide::Result<Box<dyn tomoxide::io::VolumeWriter>> {
+    let mut writer = tomoxide::io::create_writer(out, format)?;
+    if let Some(params) = ring {
+        writer = Box::new(RingWriter::new(writer, params));
+    }
+    Ok(maybe_progress(writer, progress_json))
+}
+
 /// Wrap `writer` in the [`ProgressJsonWriter`] tee when `--progress_json` is
 /// set; pass it through untouched otherwise.
 fn maybe_progress(
@@ -1551,6 +1598,7 @@ fn run_pipelined(
     prep: PrepOptions,
     distortion: Option<tomoxide::params::DistortionModel>,
     format: Option<Format>,
+    ring: Option<RingParams>,
     progress_json: bool,
     engine: &Engine,
 ) -> anyhow::Result<()> {
@@ -1570,10 +1618,7 @@ fn run_pipelined(
         z_start,
         z_end,
         move || tomoxide::prep::distortion::open(&read_path, format.as_ref(), distortion.as_ref()),
-        move || {
-            tomoxide::io::create_writer(&write_path, save_format)
-                .map(|w| maybe_progress(w, progress_json))
-        },
+        move || open_writer(&write_path, save_format, ring, progress_json),
         &geom,
         algo,
         &params,
@@ -1663,6 +1708,20 @@ fn run_sharded_subprocesses(
                 .collect::<Vec<_>>()
                 .join(",");
             cmd.arg("--reg_par").arg(csv);
+        }
+        if let Some(ring) = plan.ring {
+            cmd.arg("--remove_ring")
+                .arg("true")
+                .arg("--ring_theta_min")
+                .arg(ring.theta_min.to_string())
+                .arg("--ring_rwidth")
+                .arg(ring.rwidth.to_string())
+                .arg("--ring_thresh")
+                .arg(ring.thresh.to_string())
+                .arg("--ring_thresh_min")
+                .arg(ring.thresh_min.to_string())
+                .arg("--ring_thresh_max")
+                .arg(ring.thresh_max.to_string());
         }
         // Forward only the selected stripe method's parameters (the others would be
         // ignored) so each shard reproduces the parent's stripe removal exactly.
