@@ -3,10 +3,14 @@
 //! `scale` and `blur_edges` are real (bit-exact, Δ=0); the rest of the alignment
 //! family (`shift_images`, `add_jitter`, `align_seq`/`align_joint`) is unported —
 //! see `docs/PORTING.md` §D. [`warp_frames`] and [`move_frames`] are not tomopy
-//! ports: the first resamples each frame by its own affine map, the second by a
-//! measured per-frame shift and a detector roll, both in one resampling.
+//! ports: the first resamples each frame by its own affine map, the second moves
+//! it by a measured per-frame shift and a detector roll.
 
+use std::sync::Arc;
+
+use num_complex::Complex;
 use rayon::prelude::*;
+use rustfft::{Fft, FftPlanner};
 
 use crate::data::{Layout, Tomo};
 use crate::error::{Error, Result};
@@ -167,17 +171,15 @@ pub fn warp_frames(data: &mut Tomo<f32>, maps: &[FrameAffine]) -> Result<()> {
     Ok(())
 }
 
-/// Move every projection by its own shift and one common roll, in a single
-/// cubic-B-spline resampling per frame: `out[o] = in[M·(o + d − c) + c]` on
-/// `(row, col)`, with `d = (dy[k], dx[k])`, `c = ((rows−1)/2, (cols−1)/2)` and
-/// `M = [[cos r, sin r], [−sin r, cos r]]` for `r = roll_deg`. What sat at
-/// `o + d` in the rolled frame lands at `o`, so a measured displacement `d` is
-/// removed. Off the frame it reads the spline of the frame extended by its
-/// edges, as scipy does.
+/// Move every projection by its own shift and one common roll:
+/// `out[o] = in[M·(o + d − c) + c]` on `(row, col)`, with `d = (dy[k], dx[k])`,
+/// `c = ((rows−1)/2, (cols−1)/2)` and `M = [[cos r, sin r], [−sin r, cos r]]`
+/// for `r = roll_deg`. What sat at `o + d` in the rolled frame lands at `o`, so
+/// a measured displacement `d` is removed.
 ///
-/// This is scipy's `shift(rotate(p, roll_deg, reshape=False), (−dy, −dx))`
-/// with `order=3, mode='nearest'`, made as one resampling instead of two: the
-/// [`warp_frames`] map `a = M`, `t = M·(d − c) + c`.
+/// The roll, when there is one, is a [`warp_frames`] resampling about `c`; the
+/// shift is [`shift_frames`]', which keeps every frequency of the frame at its
+/// amplitude whatever the fraction of a pixel.
 pub fn move_frames(data: &mut Tomo<f32>, dy: &[f32], dx: &[f32], roll_deg: f32) -> Result<()> {
     let nproj = data.n_angles();
     if dy.len() != nproj || dx.len() != nproj {
@@ -192,24 +194,201 @@ pub fn move_frames(data: &mut Tomo<f32>, dy: &[f32], dx: &[f32], roll_deg: f32) 
             "move_frames: non-finite shift or roll".into(),
         ));
     }
-    let (sn, cs) = (roll_deg as f64).to_radians().sin_cos();
-    let (rows, cols) = (data.n_rows(), data.n_cols());
-    let (cy, cx) = (
-        rows.saturating_sub(1) as f64 / 2.0,
-        cols.saturating_sub(1) as f64 / 2.0,
-    );
-    let maps: Vec<FrameAffine> = dy
-        .iter()
-        .zip(dx)
-        .map(|(&dy, &dx)| {
-            let (a, b) = (dy as f64 - cy, dx as f64 - cx);
-            FrameAffine {
-                a: [[cs, sn], [-sn, cs]],
-                t: [cs * a + sn * b + cy, cs * b - sn * a + cx],
+    if roll_deg != 0.0 {
+        let (sn, cs) = (roll_deg as f64).to_radians().sin_cos();
+        let (cy, cx) = (
+            data.n_rows().saturating_sub(1) as f64 / 2.0,
+            data.n_cols().saturating_sub(1) as f64 / 2.0,
+        );
+        let roll = FrameAffine {
+            a: [[cs, sn], [-sn, cs]],
+            t: [cy - cs * cy - sn * cx, cx - cs * cx + sn * cy],
+        };
+        warp_frames(data, &vec![roll; nproj])?;
+    }
+    shift_frames(data, dy, dx)
+}
+
+/// Samples a frame axis is extended by, at least, before a Fourier shift: the
+/// stretch over which its last sample crosses to its first.
+const SHIFT_PAD: usize = 16;
+
+/// The period a frame axis of `n` samples is extended to for a Fourier shift:
+/// the first even product of 2, 3, 5 and 7 holding `n + SHIFT_PAD`.
+pub(crate) fn shift_period(n: usize) -> usize {
+    let smooth = |mut m: usize| {
+        for p in [2, 3, 5, 7] {
+            while m.is_multiple_of(p) {
+                m /= p;
             }
+        }
+        m == 1
+    };
+    let first = (n + SHIFT_PAD).next_multiple_of(2);
+    (first..)
+        .step_by(2)
+        .find(|&m| smooth(m))
+        .expect("a power of two lies ahead")
+}
+
+/// `frame` (`rows × cols`) as one period (`h × w`) of a continuous image, into
+/// `out`: past its last sample every row, then every column, crosses to its
+/// first on a raised cosine.
+pub(crate) fn periodic(frame: &[f32], rows: usize, cols: usize, out: &mut [f32], w: usize) {
+    let h = out.len() / w;
+    let cross = |q: usize, pad: usize| {
+        0.5 - 0.5 * (std::f32::consts::PI * (q + 1) as f32 / (pad + 1) as f32).cos()
+    };
+    for (r, row) in out.chunks_exact_mut(w).take(rows).enumerate() {
+        let src = &frame[r * cols..][..cols];
+        row[..cols].copy_from_slice(src);
+        let (first, last) = (src[0], src[cols - 1]);
+        for (q, v) in row[cols..].iter_mut().enumerate() {
+            let s = cross(q, w - cols);
+            *v = last * (1.0 - s) + first * s;
+        }
+    }
+    let (body, tail) = out.split_at_mut(rows * w);
+    let (first, last) = (&body[..w], &body[(rows - 1) * w..]);
+    for (q, row) in tail.chunks_exact_mut(w).enumerate() {
+        let s = cross(q, h - rows);
+        for ((v, &a), &b) in row.iter_mut().zip(last).zip(first) {
+            *v = a * (1.0 - s) + b * s;
+        }
+    }
+}
+
+/// A shift's whole pixels and the fraction left, in `[−½, ½]`.
+pub(crate) fn whole_and_fraction(d: f32) -> (isize, f32) {
+    let whole = d.round_ties_even();
+    (whole as isize, d - whole)
+}
+
+/// What a shift by the fraction `f` multiplies each frequency of an axis of
+/// period `n` by, in FFT order: `exp(2πi·k·f/n)`, and `cos(π·f)` at the
+/// Nyquist frequency, which a real axis holds only the cosine of.
+pub(crate) fn shift_phase(n: usize, f: f32) -> Vec<Complex<f32>> {
+    (0..n)
+        .map(|k| {
+            if 2 * k == n {
+                return Complex::new((std::f32::consts::PI * f).cos(), 0.0);
+            }
+            let k = if 2 * k > n {
+                k as f32 - n as f32
+            } else {
+                k as f32
+            };
+            Complex::cis(std::f32::consts::TAU * k * f / n as f32)
         })
-        .collect();
-    warp_frames(data, &maps)
+        .collect()
+}
+
+/// Move every projection by its own shift: `out[o] = in[o + d]` on
+/// `(row, col)` with `d = (dy[k], dx[k])`. The fraction of a pixel in `d` is a
+/// phase ramp on the frame's spectrum, so a shift blurs nothing: but for the
+/// Nyquist frequency, every frequency keeps its amplitude, whatever the
+/// fraction. The whole pixels are a copy. For the spectrum the frame is made
+/// one period of a continuous image ([`periodic`]); past its edge the output
+/// reads the shifted frame's nearest pixel.
+pub fn shift_frames(data: &mut Tomo<f32>, dy: &[f32], dx: &[f32]) -> Result<()> {
+    let nproj = data.n_angles();
+    if dy.len() != nproj || dx.len() != nproj {
+        return Err(Error::InvalidParam(format!(
+            "shift_frames: {} dy and {} dx for {nproj} projections",
+            dy.len(),
+            dx.len()
+        )));
+    }
+    if dy.iter().chain(dx).any(|v| !v.is_finite()) {
+        return Err(Error::InvalidParam("shift_frames: non-finite shift".into()));
+    }
+    let (rows, cols) = (data.n_rows(), data.n_cols());
+    if nproj == 0 || rows == 0 || cols == 0 {
+        return Ok(());
+    }
+    let target = data.layout;
+    if target != Layout::Projection || !data.array.is_standard_layout() {
+        *data = data.to_layout(Layout::Projection);
+    }
+    let (h, w) = (shift_period(rows), shift_period(cols));
+    let mut planner = FftPlanner::<f32>::new();
+    let across = (planner.plan_fft_forward(w), planner.plan_fft_inverse(w));
+    let down = (planner.plan_fft_forward(h), planner.plan_fft_inverse(h));
+    let frames = data.array.as_slice_mut().expect("standard layout");
+    frames
+        .par_chunks_mut(rows * cols)
+        .zip(dy.par_iter().zip(dx))
+        .for_each_init(
+            || {
+                (
+                    vec![0.0f32; h * w],
+                    vec![Complex::new(0.0f32, 0.0); h.max(w)],
+                    vec![0.0f32; rows * cols],
+                )
+            },
+            |(ext, line, moved), (frame, (&dy, &dx))| {
+                let ((iy, fy), (ix, fx)) = (whole_and_fraction(dy), whole_and_fraction(dx));
+                if fy != 0.0 || fx != 0.0 {
+                    periodic(frame, rows, cols, ext, w);
+                    if fx != 0.0 {
+                        let phase = shift_phase(w, fx);
+                        let line = &mut line[..w];
+                        for row in ext.chunks_exact_mut(w) {
+                            shift_line(row, 1, line, &phase, &across);
+                        }
+                    }
+                    if fy != 0.0 {
+                        let phase = shift_phase(h, fy);
+                        let line = &mut line[..h];
+                        for c in 0..cols {
+                            shift_line(&mut ext[c..], w, line, &phase, &down);
+                        }
+                    }
+                    for (dst, src) in frame.chunks_exact_mut(cols).zip(ext.chunks_exact(w)) {
+                        dst.copy_from_slice(&src[..cols]);
+                    }
+                }
+                if iy != 0 || ix != 0 {
+                    moved.copy_from_slice(frame);
+                    let at = |o: usize, d: isize, n: usize| {
+                        (o as isize + d).clamp(0, n as isize - 1) as usize
+                    };
+                    for (i, row) in frame.chunks_exact_mut(cols).enumerate() {
+                        let src = &moved[at(i, iy, rows) * cols..][..cols];
+                        for (j, v) in row.iter_mut().enumerate() {
+                            *v = src[at(j, ix, cols)];
+                        }
+                    }
+                }
+            },
+        );
+    if target != Layout::Projection {
+        *data = data.to_layout(target);
+    }
+    Ok(())
+}
+
+/// Every `step`-th of `samples`, one line of a frame, shifted by `phase` in
+/// place, through `line`.
+fn shift_line(
+    samples: &mut [f32],
+    step: usize,
+    line: &mut [Complex<f32>],
+    phase: &[Complex<f32>],
+    (forward, inverse): &(Arc<dyn Fft<f32>>, Arc<dyn Fft<f32>>),
+) {
+    for (l, s) in line.iter_mut().zip(samples.iter().step_by(step)) {
+        *l = Complex::new(*s, 0.0);
+    }
+    forward.process(line);
+    for (l, p) in line.iter_mut().zip(phase) {
+        *l *= p;
+    }
+    inverse.process(line);
+    let scale = 1.0 / line.len() as f32;
+    for (s, l) in samples.iter_mut().step_by(step).zip(line.iter()) {
+        *s = l.re * scale;
+    }
 }
 
 /// The cubic-B-spline coefficients of `frame` (`rows × cols`) padded by
@@ -268,6 +447,7 @@ mod tests {
     use super::*;
     use crate::data::Layout;
     use ndarray::Array3;
+    use std::f32::consts::PI;
 
     #[test]
     fn scale_normalizes_by_peak_magnitude() {
@@ -325,24 +505,81 @@ mod tests {
         }
     }
 
-    /// Past the edge it reads what scipy 1.13.1's
-    /// `shift(f, (−0.4, 2.7), order=3, mode='nearest')` reads.
+    /// White noise, the frame a blurring shift costs most.
+    fn noise(rows: usize, cols: usize) -> Array3<f32> {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        Array3::from_shape_fn((1, rows, cols), |_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+        })
+    }
+
+    fn interior_energy(a: &Array3<f32>) -> f64 {
+        let (_, rows, cols) = a.dim();
+        a.indexed_iter()
+            .filter(|&((_, i, j), _)| i >= 8 && j >= 8 && i < rows - 8 && j < cols - 8)
+            .map(|(_, &v)| (v as f64).powi(2))
+            .sum()
+    }
+
+    /// A shift keeps a noise frame's energy whatever its fraction of a pixel:
+    /// at zero, a quarter and a half pixel on either axis and on both.
     #[test]
-    fn move_frames_reads_past_the_edge_as_scipy_shift() {
-        let src = Array3::from_shape_fn((1, 4, 6), |(_, r, c)| {
-            ((3 * r + 7 * c) % 5) as f32 + 0.25 * r as f32
-        });
-        let mut t = Tomo::new(src, Layout::Projection);
-        move_frames(&mut t, &[0.4], &[-2.7], 0.0).unwrap();
-        #[rustfmt::skip]
-        let want = [
-            1.472188, 1.445359, 1.545486, 1.159575, 1.725208, 3.519763,
-            2.657169, 2.63813, 2.709184, 2.411628, 1.016459, 2.02057,
-            2.455581, 2.480741, 2.386841, 2.758071, 2.931692, 1.194648,
-            5.197221, 5.093313, 5.481104, 3.933387, 2.036161, 3.506029,
-        ];
-        for (k, (&v, &w)) in t.array.iter().zip(&want).enumerate() {
-            assert!((v - w).abs() < 1e-5, "[{}][{}] {v} want {w}", k / 6, k % 6);
+    fn move_frames_keeps_the_energy_of_noise_at_any_fraction() {
+        let src = noise(96, 120);
+        let whole = interior_energy(&src);
+        for (dy, dx) in [
+            (0.0, 0.0),
+            (0.25, 0.0),
+            (0.0, 0.5),
+            (0.5, 0.5),
+            (-0.37, 1.5),
+        ] {
+            let mut t = Tomo::new(src.clone(), Layout::Projection);
+            move_frames(&mut t, &[dy], &[dx], 0.0).unwrap();
+            let kept = interior_energy(&t.array) / whole;
+            assert!((kept - 1.0).abs() < 0.03, "({dy}, {dx}) keeps {kept}");
+        }
+    }
+
+    /// A smooth blob moved by a fraction of a pixel is the blob at `o + d`.
+    #[test]
+    fn move_frames_moves_a_blob_by_a_fraction_of_a_pixel() {
+        let (rows, cols) = (48, 56);
+        let blob = |r: f32, c: f32| (-((r - 22.0).powi(2) + (c - 30.0).powi(2)) / 18.0).exp();
+        let src = Array3::from_shape_fn((1, rows, cols), |(_, r, c)| blob(r as f32, c as f32));
+        let (dy, dx) = (2.3f32, -0.7f32);
+        let mut t = Tomo::new(src, Layout::Projection).to_layout(Layout::Sinogram);
+        move_frames(&mut t, &[dy], &[dx], 0.0).unwrap();
+        assert_eq!(t.layout, Layout::Sinogram);
+        for ((i, _, j), &v) in t.array.indexed_iter() {
+            let want = blob(i as f32 + dy, j as f32 + dx);
+            assert!((v - want).abs() < 1e-4, "[{i},{j}] {v} want {want}");
+        }
+    }
+
+    /// The periodic extension ends where it began: the sample after the last
+    /// of a period is within one cross-fade step of the first.
+    #[test]
+    fn periodic_extension_is_continuous_across_the_wrap() {
+        let (rows, cols) = (10, 14);
+        let src = Array3::from_shape_fn((1, rows, cols), |(_, r, c)| (r * 3 + c * 5) as f32);
+        let (h, w) = (shift_period(rows), shift_period(cols));
+        assert!(h >= rows + SHIFT_PAD && w >= cols + SHIFT_PAD && h % 2 == 0 && w % 2 == 0);
+        let mut ext = vec![0.0f32; h * w];
+        periodic(src.as_slice().unwrap(), rows, cols, &mut ext, w);
+        let step = |pad: usize, span: f32| span * 0.5 * (1.0 - (PI / (pad + 1) as f32).cos());
+        for r in 0..h {
+            let (first, last, edge) = (ext[r * w], ext[r * w + w - 1], ext[r * w + cols - 1]);
+            let bound = step(w - cols, (edge - first).abs()) + 1e-4;
+            assert!((last - first).abs() <= bound, "row {r}: {last} to {first}");
+        }
+        for c in 0..w {
+            let (first, last, edge) = (ext[c], ext[(h - 1) * w + c], ext[(rows - 1) * w + c]);
+            let bound = step(h - rows, (edge - first).abs()) + 1e-4;
+            assert!((last - first).abs() <= bound, "col {c}: {last} to {first}");
         }
     }
 
@@ -360,9 +597,9 @@ mod tests {
         }
     }
 
-    /// A cubic spline reproduces a linear ramp away from the edge, so a
-    /// sub-pixel shift under an odd roll reads the ramp exactly where
-    /// `M·(o + d − c) + c` says, on a non-square frame in sinogram layout.
+    /// Away from the edge, where the ramp's break rings, a sub-pixel shift
+    /// under an odd roll reads a linear ramp where `M·(o + d − c) + c` says,
+    /// on a non-square frame in sinogram layout.
     #[test]
     fn move_frames_samples_at_the_rolled_and_shifted_position() {
         let (rows, cols) = (30, 40);
@@ -379,11 +616,13 @@ mod tests {
         for ((i, _, j), &v) in t.array.indexed_iter() {
             let (a, b) = (i as f64 + dy - cy, j as f64 + dx - cx);
             let (r, c) = (cs * a + sn * b + cy, cs * b - sn * a + cx);
-            if r < 4.0 || c < 4.0 || r > (rows - 5) as f64 || c > (cols - 5) as f64 {
+            let inner = |v: f64, n: usize| v >= 8.0 && v <= (n - 9) as f64;
+            if !(inner(r, rows) && inner(c, cols) && inner(i as f64, rows) && inner(j as f64, cols))
+            {
                 continue;
             }
             let want = ramp(r, c) as f32;
-            assert!((v - want).abs() < 1e-3, "[{i},{j}] {v} want {want}");
+            assert!((v - want).abs() < 0.02, "[{i},{j}] {v} want {want}");
             checked += 1;
         }
         assert!(checked > 200, "only {checked} interior samples");

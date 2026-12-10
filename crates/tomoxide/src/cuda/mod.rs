@@ -692,7 +692,7 @@ mod cuda_impl {
     use crate::geometry::{lamino_phi, lamino_tilt_deg, Angles, Beam, Center, Geometry};
     use crate::params::{FilterName, StripeMethod};
     use crate::pipeline::{check_cancel, CancelToken};
-    use crate::prep::alignment::{spline_coeffs, SPLINE_PAD};
+    use crate::prep::alignment::{periodic, shift_period};
     use crate::prep::normalize::{darkflat_frames, DarkFlat};
     use ndarray::{s, Array3, ArrayView3, ArrayViewMut2, Axis};
     use rayon::prelude::*;
@@ -3635,9 +3635,10 @@ mod cuda_impl {
         pad: usize,
         /// Pixels the focus disk keeps in a slice.
         cnt: usize,
-        /// Each frame's `exp(−p)` spline coefficients, `[nproj, rows + 2·SPLINE_PAD,
-        /// n + 2·SPLINE_PAD]`.
-        coef: Coef,
+        /// The period `[h, w]` each frame is extended to for its shift.
+        period: (usize, usize),
+        /// Each frame's `exp(−p)` as one period, `[nproj, h, w]`.
+        held: Held,
         theta: DevBuf,
         mask: DevBuf,
         /// This evaluation's `dy` then `dx`.
@@ -3656,47 +3657,54 @@ mod cuda_impl {
         dmx: DevBuf,
         dmy: DevBuf,
         gpad: DevBuf,
+        /// One angle chunk's spectrum and its shifted copy, `[len, h, w/2 + 1]`
+        /// complex, and the shifted frames and a shift derivative of them,
+        /// `[len, h, w]`.
+        spec: DevBuf,
+        work: DevBuf,
+        moved: DevBuf,
+        dmoved: DevBuf,
         chunks: Vec<(usize, usize)>,
-        /// The filter and back-projection handles for each chunk length.
-        handles: Vec<(usize, Handle, Handle)>,
+        /// The filter, back-projection and mover handles for each chunk length.
+        handles: Vec<(usize, Handle, Handle, Handle)>,
     }
 
-    /// Host memory for a stack's coefficients: page-locked where the driver
+    /// Host memory for a stack's periodic frames: page-locked where the driver
     /// grants that much, pageable otherwise.
-    enum HostCoef {
+    enum HostFrames {
         Pinned(PinnedBuf<f32>),
         Pageable(Vec<f32>),
     }
 
-    impl HostCoef {
+    impl HostFrames {
         fn new(len: usize) -> Self {
             match PinnedBuf::new(len) {
-                Ok(b) => HostCoef::Pinned(b),
-                Err(_) => HostCoef::Pageable(vec![0.0f32; len]),
+                Ok(b) => HostFrames::Pinned(b),
+                Err(_) => HostFrames::Pageable(vec![0.0f32; len]),
             }
         }
 
         fn as_slice(&self) -> &[f32] {
             match self {
-                HostCoef::Pinned(b) => b.as_slice(),
-                HostCoef::Pageable(v) => v,
+                HostFrames::Pinned(b) => b.as_slice(),
+                HostFrames::Pageable(v) => v,
             }
         }
 
         fn as_mut_slice(&mut self) -> &mut [f32] {
             match self {
-                HostCoef::Pinned(b) => b.as_mut_slice(),
-                HostCoef::Pageable(v) => v,
+                HostFrames::Pinned(b) => b.as_mut_slice(),
+                HostFrames::Pageable(v) => v,
             }
         }
     }
 
-    /// A stack's coefficients where [`BandFrames`] keeps them.
-    enum Coef {
+    /// A stack's periodic frames where [`BandFrames`] keeps them.
+    enum Held {
         Device(DevBuf),
         /// `chunk` holds the angle chunk being moved.
         Host {
-            all: HostCoef,
+            all: HostFrames,
             chunk: DevBuf,
         },
     }
@@ -3738,26 +3746,26 @@ mod cuda_impl {
             let dev = *selected_devices().first().unwrap_or(&0);
             ck(unsafe { ffi::tomoxide_cuda_set_device(dev) }, "set_device")?;
             let fsz = std::mem::size_of::<f32>();
-            let (h, w) = (rows + 2 * SPLINE_PAD, n + 2 * SPLINE_PAD);
-            // The coefficients of frames `b0 ..` into `out`.
+            let (h, w) = (shift_period(rows), shift_period(n));
+            // Frames `b0 ..`, each `exp(−p)` as one period, into `out`.
             let fill = |b0: usize, out: &mut [f32]| {
                 out.par_chunks_mut(h * w).enumerate().for_each_init(
-                    || (vec![0.0f32; rows * n], vec![0.0f32; h]),
-                    |(frame, line), (k, out)| {
+                    || vec![0.0f32; rows * n],
+                    |frame, (k, out)| {
                         let p = proj.index_axis(Axis(0), b0 + k);
                         for (t, &v) in frame.iter_mut().zip(p.iter()) {
                             *t = (-v).exp();
                         }
-                        spline_coeffs(frame, rows, n, out, line);
+                        periodic(frame, rows, n, out, w);
                     },
                 );
             };
             // The device's copy first: the angle chunks below take what it leaves.
             let (on_device, on_host) = match frames {
                 BandFrames::Device => {
-                    let coef = DevBuf::new(nproj * h * w * fsz)?;
+                    let held = DevBuf::new(nproj * h * w * fsz)?;
                     // A batch of frames at a time, so the host never holds the
-                    // stack's coefficients.
+                    // stack's periodic frames.
                     const BATCH: usize = 64;
                     let mut host = vec![0.0f32; BATCH.min(nproj) * h * w];
                     for b0 in (0..nproj).step_by(BATCH) {
@@ -3766,18 +3774,18 @@ mod cuda_impl {
                         ck(
                             unsafe {
                                 ffi::tomoxide_cuda_memcpy_h2d(
-                                    (coef.ptr as *mut f32).add(b0 * h * w) as *mut c_void,
+                                    (held.ptr as *mut f32).add(b0 * h * w) as *mut c_void,
                                     host.as_ptr() as *const c_void,
                                     std::mem::size_of_val(host),
                                 )
                             },
-                            "coef upload",
+                            "frame upload",
                         )?;
                     }
-                    (Some(coef), None)
+                    (Some(held), None)
                 }
                 BandFrames::Host => {
-                    let mut all = HostCoef::new(nproj * h * w);
+                    let mut all = HostFrames::new(nproj * h * w);
                     fill(0, all.as_mut_slice());
                     (None, Some(all))
                 }
@@ -3822,10 +3830,15 @@ mod cuda_impl {
             let theta_dev = DevBuf::from_host_f32(theta)?;
             // Per angle: a frame, its two shift derivatives and its padded copy,
             // for each of the (at most two) filter handles its spectrum and a
-            // cuFFT work area taken as large again, and the coefficients a host
-            // stack uploads.
+            // cuFFT work area taken as large again; the periodic frame's
+            // spectrum, its shifted copy and two real frames, for each of the
+            // (at most two) movers' two plans a work area taken as large as
+            // one spectrum; and the periodic frame a host stack uploads.
+            let hspec = h * (w / 2 + 1) * 2;
             let per = (3 * rows * n + rows * pad) * fsz
                 + 2 * 2 * rows * nfreq * 2 * fsz
+                + (2 * hspec + 2 * h * w) * fsz
+                + 2 * 2 * hspec * fsz
                 + on_host.as_ref().map_or(0, |_| h * w * fsz);
             let by_mem = device_free_bytes() / 10 * 8 / per;
             let by_idx = I32_INDEX_LIMIT / 100 * 88 / (rows * pad);
@@ -3842,15 +3855,19 @@ mod cuda_impl {
             let dmx = DevBuf::new(rows * alen * n * fsz)?;
             let dmy = DevBuf::new(rows * alen * n * fsz)?;
             let gpad = DevBuf::new(rows * alen * pad * fsz)?;
-            let coef = match (on_device, on_host) {
-                (Some(all), _) => Coef::Device(all),
-                (None, Some(all)) => Coef::Host {
+            let spec = DevBuf::new(alen * hspec * fsz)?;
+            let work = DevBuf::new(alen * hspec * fsz)?;
+            let moved = DevBuf::new(alen * h * w * fsz)?;
+            let dmoved = DevBuf::new(alen * h * w * fsz)?;
+            let held = match (on_device, on_host) {
+                (Some(all), _) => Held::Device(all),
+                (None, Some(all)) => Held::Host {
                     all,
                     chunk: DevBuf::new(alen * h * w * fsz)?,
                 },
                 (None, None) => unreachable!("frames are held on the device or the host"),
             };
-            let mut handles: Vec<(usize, Handle, Handle)> = Vec::new();
+            let mut handles: Vec<(usize, Handle, Handle, Handle)> = Vec::new();
             for &(_, len) in &chunks {
                 if handles.iter().any(|(l, ..)| *l == len) {
                     continue;
@@ -3867,6 +3884,11 @@ mod cuda_impl {
                         ffi::tomoxide_linerec_free,
                         "cfunc_linerec",
                     )?,
+                    Handle::new(
+                        unsafe { ffi::tomoxide_bf_mover_new(len as i32, h as i32, w as i32) },
+                        ffi::tomoxide_bf_mover_free,
+                        "band focus mover",
+                    )?,
                 ));
             }
             Ok(Self {
@@ -3881,7 +3903,8 @@ mod cuda_impl {
                 filter,
                 pad,
                 cnt,
-                coef,
+                period: (h, w),
+                held,
                 theta: theta_dev,
                 mask: mask_dev,
                 shift,
@@ -3895,6 +3918,10 @@ mod cuda_impl {
                 dmx,
                 dmy,
                 gpad,
+                spec,
+                work,
+                moved,
+                dmoved,
                 chunks,
                 handles,
             })
@@ -3945,7 +3972,7 @@ mod cuda_impl {
                 )?;
             }
             for &(a0, len) in &self.chunks {
-                let (fh, _) = self.handles(len);
+                let (fh, ..) = self.handles(len);
                 self.move_chunk(a0, len, true)?;
                 self.filter_frames(self.dmx.ptr, self.w.ptr, len, fh)?;
                 self.filter_frames(self.dmy.ptr, self.w.ptr, len, fh)?;
@@ -3990,14 +4017,15 @@ mod cuda_impl {
             std::f32::consts::PI / self.nproj as f32
         }
 
-        /// The filter and back-projection handles for a chunk of `len` angles.
-        fn handles(&self, len: usize) -> (&Handle, &Handle) {
-            let (_, fh, bh) = self
+        /// The filter, back-projection and mover handles for a chunk of `len`
+        /// angles.
+        fn handles(&self, len: usize) -> (&Handle, &Handle, &Handle) {
+            let (_, fh, bh, mh) = self
                 .handles
                 .iter()
                 .find(|(l, ..)| *l == len)
                 .expect("a handle per chunk length");
-            (fh, bh)
+            (fh, bh, mh)
         }
 
         /// Upload this evaluation's shifts and filters and back-project the band
@@ -4042,7 +4070,7 @@ mod cuda_impl {
             )?;
             let null = std::ptr::null_mut::<c_void>();
             for &(a0, len) in &self.chunks {
-                let (fh, bh) = self.handles(len);
+                let (fh, bh, _) = self.handles(len);
                 self.move_chunk(a0, len, false)?;
                 self.filter_frames(self.m.ptr, self.w.ptr, len, fh)?;
                 unsafe {
@@ -4104,12 +4132,12 @@ mod cuda_impl {
             } else {
                 (null, null)
             };
-            let dy = self.shift.ptr as *const f32;
-            // The coefficients the kernel reads, and frame `a0`'s place in them.
-            let (coef, c0) = match &self.coef {
-                Coef::Device(all) => (all.ptr, a0),
-                Coef::Host { all, chunk } => {
-                    let hw = (self.rows + 2 * SPLINE_PAD) * (self.n + 2 * SPLINE_PAD);
+            let (dy, hw) = (self.shift.ptr as *const f32, self.period.0 * self.period.1);
+            let frames = match &self.held {
+                Held::Device(all) => unsafe {
+                    (all.ptr as *const f32).add(a0 * hw) as *const c_void
+                },
+                Held::Host { all, chunk } => {
                     let src = &all.as_slice()[a0 * hw..(a0 + len) * hw];
                     ck(
                         unsafe {
@@ -4119,25 +4147,28 @@ mod cuda_impl {
                                 std::mem::size_of_val(src),
                             )
                         },
-                        "coef chunk upload",
+                        "frame chunk upload",
                     )?;
-                    (chunk.ptr, 0)
+                    chunk.ptr as *const c_void
                 }
             };
+            let (.., mover) = self.handles(len);
             ck(
                 unsafe {
                     ffi::tomoxide_bf_move(
+                        mover.ptr,
                         self.m.ptr,
                         dmx,
                         dmy,
-                        coef,
-                        dy,
-                        dy.add(self.nproj),
-                        a0 as i32,
-                        c0 as i32,
-                        len as i32,
+                        frames,
+                        dy.add(a0),
+                        dy.add(self.nproj + a0),
                         self.rows as i32,
                         self.n as i32,
+                        self.spec.ptr,
+                        self.work.ptr,
+                        self.moved.ptr,
+                        self.dmoved.ptr,
                         null,
                     )
                 },

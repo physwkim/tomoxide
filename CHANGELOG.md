@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking: `prep::alignment::move_frames`, `PreppedStack::moved` and
+  `cuda::LaminoBandFocus` shift a frame without blurring it.** The fraction
+  of a pixel in a shift is a phase ramp on the frame's spectrum
+  (`prep::alignment::shift_frames`) and the whole pixels a copy, where a
+  cubic spline read every sample between its neighbours and took a few
+  per cent of a noisy stack's focus at half a pixel, so a focus search
+  settled on whole pixels. Values differ from the spline's, most at a
+  frame's edge; a roll is still a spline resampling.
+
 ## [0.15.0] - 2026-11-28
 
 ### Added
