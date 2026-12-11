@@ -130,10 +130,9 @@ fn select_keeps_the_named_projections_in_order() {
     assert!(e.to_string().contains("out of range"));
 }
 
-/// A centre sweep scores a candidate by its mean slice focus over the band:
-/// under a tilt the band's own back-projection, in parallel beam a probe per
-/// slice. Without a band it scores the slice it shows, and the band never
-/// changes the frames.
+/// A centre sweep scores a candidate by its mean slice focus over the band,
+/// the band's own back-projection. Without a band it scores the slice it
+/// shows, and the band never changes the frames.
 #[test]
 fn center_sweep_scores_the_band_by_its_mean() {
     let engine = match Engine::new(BackendKind::Cuda) {
@@ -143,7 +142,15 @@ fn center_sweep_scores_the_band_by_its_mean() {
             return;
         }
     };
-    let stack = PreppedStack::load(engine.backend(), FIXTURE.as_ref()).unwrap();
+    let full = PreppedStack::load(engine.backend(), FIXTURE.as_ref()).unwrap();
+    // 6 rows and, binned, 3: a tilt rounds an odd count's depth up.
+    let odd = full.binned(engine.backend(), 2).unwrap();
+    for stack in [&full, &odd] {
+        center_sweep_band(stack);
+    }
+}
+
+fn center_sweep_band(stack: &PreppedStack) {
     let (nproj, _nz, nx) = stack.shape();
     let centers = [
         nx as f32 / 2.0 - 1.0,
@@ -169,40 +176,42 @@ fn center_sweep_scores_the_band_by_its_mean() {
             })
             .unwrap();
         assert_eq!(banded.scored, band);
-        // A tilted band is scored per candidate, a parallel one per slice.
-        let of = tilt.map_or(band.1 - band.0 + 1, |_| centers.len());
+        let of = centers.len();
         assert_eq!(said, (1..=of).map(|i| (i, of)).collect::<Vec<_>>());
         let err = nrmse(
             banded.frames.as_slice().unwrap(),
             one.frames.as_slice().unwrap(),
         );
         assert!(err < 1e-5, "{tilt:?}: the band changed the frames by {err}");
-        let want: Vec<f64> = match tilt {
-            Some(t) => {
-                let filter = ReconParams::default().filter_name;
-                let mut scorer = stack
-                    .band_focus(filter, t, band, tomoxide::cuda::BandFrames::Device)
-                    .unwrap();
-                let still = vec![0.0; nproj];
-                centers
-                    .iter()
-                    .map(|&c| mean(&scorer.profile(&still, &still, c).unwrap()))
-                    .collect()
+        let filter = ReconParams::default().filter_name;
+        let mut scorer = stack
+            .band_focus(filter, tilt, band, tomoxide::cuda::BandFrames::Device)
+            .unwrap();
+        let still = vec![0.0; nproj];
+        let profiles: Vec<Vec<f64>> = centers
+            .iter()
+            .map(|&c| scorer.profile(&still, &still, c).unwrap())
+            .collect();
+        let want: Vec<f64> = profiles.iter().map(|p| mean(p)).collect();
+        if tilt.is_none() {
+            // The parallel band's slices score as the probe's at that z. One
+            // centre a probe: a sweep's others are its first moved, which
+            // differs near the field's edge and, on 64 columns, in the disk.
+            for z in band.0..=band.1 {
+                for (p, &c) in profiles.iter().zip(&centers) {
+                    let probe = stack
+                        .center_sweep(None, z, None, &[c], None, &mut |_, _| {})
+                        .unwrap()
+                        .focus[0];
+                    let rel = (p[z - band.0] / probe - 1.0).abs();
+                    assert!(
+                        rel < 1e-5,
+                        "slice {z}, centre {c}: band {} against probe {probe}",
+                        p[z - band.0]
+                    );
+                }
             }
-            None => {
-                let by_slice: Vec<Vec<f64>> = (band.0..=band.1)
-                    .map(|z| {
-                        stack
-                            .center_sweep(None, z, None, &centers, None, &mut |_, _| {})
-                            .unwrap()
-                            .focus
-                    })
-                    .collect();
-                (0..centers.len())
-                    .map(|i| mean(&by_slice.iter().map(|f| f[i]).collect::<Vec<_>>()))
-                    .collect()
-            }
-        };
+        }
         for (got, want) in banded.focus.iter().zip(&want) {
             assert!(
                 (got / want - 1.0).abs() < 1e-6,
@@ -223,8 +232,11 @@ fn center_sweep_scores_the_band_by_its_mean() {
         );
         assert!(matches!(stopped, Err(tomoxide::Error::Cancelled)));
     }
-    let Err(e) = stack.center_sweep(None, 0, Some((3, 2)), &centers, None, &mut |_, _| {}) else {
-        panic!("an empty band scored");
-    };
-    assert!(e.to_string().contains("holds no slices"));
+    for tilt in [Some(20.0), None] {
+        let Err(e) = stack.center_sweep(tilt, 0, Some((3, 2)), &centers, None, &mut |_, _| {})
+        else {
+            panic!("{tilt:?}: an empty band scored");
+        };
+        assert!(e.to_string().contains("holds no slices"), "{tilt:?}: {e}");
+    }
 }

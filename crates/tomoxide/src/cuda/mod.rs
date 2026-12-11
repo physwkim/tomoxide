@@ -363,8 +363,8 @@ impl LaminoReprojector {
 }
 
 /// A projection stack held on the device to score one band of its linerec
-/// laminography reconstruction for per-frame shifts and a rotation centre, and
-/// to differentiate that score. A frame moves as
+/// reconstruction, laminography or parallel beam, for per-frame shifts and a
+/// rotation centre, and to differentiate that score. A frame moves as
 /// [`PreppedStack::moved`](crate::align::PreppedStack::moved) moves it (no
 /// roll); each band slice scores as
 /// [`slice_focus`](crate::recon::center::slice_focus). Only the shifts and the
@@ -382,6 +382,9 @@ pub enum BandFrames {
     Device,
     /// In host memory; an evaluation uploads them an angle chunk at a time.
     Host,
+    /// On the device if the stack takes at most half the free memory the
+    /// band leaves, the rest left to the angle chunks; else in host memory.
+    Auto,
 }
 
 /// [`LaminoBandFocus::gradient`]'s result.
@@ -399,12 +402,13 @@ pub struct BandFocusGradient {
 impl LaminoBandFocus {
     /// Hold `proj` (`[nproj, rows, n]` `−log` frames at angles `theta`,
     /// radians) in `frames` to score slices `z.0 ..= z.1` of its
-    /// reconstruction at `tilt_deg`, filtered with `filter`.
+    /// reconstruction at `tilt_deg` (`None` = parallel beam), filtered with
+    /// `filter`.
     pub fn new(
         proj: ndarray::ArrayView3<'_, f32>,
         theta: &[f32],
         filter: crate::params::FilterName,
-        tilt_deg: f32,
+        tilt_deg: Option<f32>,
         z: (usize, usize),
         frames: BandFrames,
     ) -> Result<Self> {
@@ -3718,7 +3722,7 @@ mod cuda_impl {
             proj: ArrayView3<'_, f32>,
             theta: &[f32],
             filter: FilterName,
-            tilt_deg: f32,
+            tilt_deg: Option<f32>,
             z: (usize, usize),
             frames: BandFrames,
         ) -> Result<Self> {
@@ -3730,7 +3734,12 @@ mod cuda_impl {
                     theta.len()
                 )));
             }
-            let depth = super::lamino_recon_height(rows, tilt_deg);
+            // A tilt rounds the depth up to even, so tilt 0 is not parallel
+            // beam's: an odd row count would score every slice one row off.
+            let depth = match tilt_deg {
+                Some(d) => super::lamino_recon_height(rows, d),
+                None => rows,
+            };
             let (z0, z1) = z;
             if z0 > z1 || z1 >= depth {
                 return Err(Error::InvalidParam(format!(
@@ -3760,10 +3769,19 @@ mod cuda_impl {
                     },
                 );
             };
+            let held_bytes = nproj * h * w * fsz;
+            let device = match frames {
+                BandFrames::Device => true,
+                BandFrames::Host => false,
+                // Net of the band's volume and residual below.
+                BandFrames::Auto => {
+                    held_bytes <= device_free_bytes().saturating_sub(2 * nb * n * n * fsz) / 2
+                }
+            };
             // The device's copy first: the angle chunks below take what it leaves.
-            let (on_device, on_host) = match frames {
-                BandFrames::Device => {
-                    let held = DevBuf::new(nproj * h * w * fsz)?;
+            let (on_device, on_host) = match device {
+                true => {
+                    let held = DevBuf::new(held_bytes)?;
                     // A batch of frames at a time, so the host never holds the
                     // stack's periodic frames.
                     const BATCH: usize = 64;
@@ -3784,7 +3802,7 @@ mod cuda_impl {
                     }
                     (Some(held), None)
                 }
-                BandFrames::Host => {
+                false => {
                     let mut all = HostFrames::new(nproj * h * w);
                     fill(0, all.as_mut_slice());
                     (None, Some(all))
@@ -3899,7 +3917,7 @@ mod cuda_impl {
                 z0,
                 nb,
                 depth,
-                phi: lamino_phi(tilt_deg),
+                phi: tilt_deg.map_or(std::f32::consts::FRAC_PI_2, lamino_phi),
                 filter,
                 pad,
                 cnt,

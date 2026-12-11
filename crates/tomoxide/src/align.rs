@@ -189,12 +189,12 @@ impl PreppedStack {
     }
 
     /// This stack held in `frames` to score slices `z.0 ..= z.1` of its
-    /// linerec reconstruction at `tilt_deg`, filtered with `filter`, for
-    /// per-projection shifts and a centre. CUDA-only.
+    /// linerec reconstruction at `tilt_deg` (`None` = parallel beam), filtered
+    /// with `filter`, for per-projection shifts and a centre. CUDA-only.
     pub fn band_focus(
         &self,
         filter: FilterName,
-        tilt_deg: f32,
+        tilt_deg: Option<f32>,
         z: (usize, usize),
         frames: BandFrames,
     ) -> Result<LaminoBandFocus> {
@@ -282,13 +282,12 @@ impl PreppedStack {
     /// (inclusive slices of the volume at `tilt_deg`), else on `slice` alone.
     /// Each slice peaks at its own centre by what it holds (on a quartz scan,
     /// eleven slices of one band from 1045 to 1063 px, their mean at 1055), so
-    /// one slice answers for its own content. Under a tilt the band is scored
-    /// by [`band_focus`](Self::band_focus), a linerec back-projection of it
-    /// per candidate; in parallel beam by a probe sweep per slice. A fired
-    /// `cancel` stops it at the next probe or candidate with
-    /// [`Error::Cancelled`]. `on_scored(done, of)` runs after each candidate
-    /// of a tilted band, or each slice of a parallel one, is scored; a sweep
-    /// without a band is one probe and never calls it. CUDA-only.
+    /// one slice answers for its own content. The band is scored by
+    /// [`band_focus`](Self::band_focus), a linerec back-projection of it per
+    /// candidate, the frames held as [`BandFrames::Auto`]. A fired `cancel`
+    /// stops it at the next probe or candidate with [`Error::Cancelled`].
+    /// `on_scored(done, of)` runs after each candidate of a band is scored; a
+    /// sweep without a band is one probe and never calls it. CUDA-only.
     pub fn center_sweep(
         &self,
         tilt_deg: Option<f32>,
@@ -302,15 +301,24 @@ impl PreppedStack {
         // geometry's centre is not read.
         let geom = self.geometry(self.nx as f32 / 2.0, tilt_deg);
         let params = ReconParams::default();
-        let probe = |z: usize| {
-            crate::cuda::center_probe_sweep(&self.data, &geom, &params, centers, z as i32, cancel)
-        };
-        let frames = probe(slice)?;
-        let focus = match (band, tilt_deg) {
-            (None, _) => crate::recon::center::focus_by_z(frames.view()),
-            (Some(z), Some(tilt)) => {
+        let frames = crate::cuda::center_probe_sweep(
+            &self.data,
+            &geom,
+            &params,
+            centers,
+            slice as i32,
+            cancel,
+        )?;
+        let focus = match band {
+            None => crate::recon::center::focus_by_z(frames.view()),
+            Some((lo, hi)) => {
+                if lo > hi {
+                    return Err(Error::Backend(format!(
+                        "centre sweep: band {lo}..={hi} holds no slices"
+                    )));
+                }
                 let mut scorer =
-                    self.band_focus(params.filter_name, tilt, z, BandFrames::Device)?;
+                    self.band_focus(params.filter_name, tilt_deg, (lo, hi), BandFrames::Auto)?;
                 let still = vec![0.0; self.nproj];
                 centers
                     .iter()
@@ -322,20 +330,6 @@ impl PreppedStack {
                         Ok(profile.iter().sum::<f64>() / profile.len() as f64)
                     })
                     .collect::<Result<_>>()?
-            }
-            (Some((lo, hi)), None) => {
-                if lo > hi {
-                    return Err(Error::Backend(format!(
-                        "centre sweep: band {lo}..={hi} holds no slices"
-                    )));
-                }
-                let mut sum = vec![0.0; centers.len()];
-                for z in lo..=hi {
-                    let scored = crate::recon::center::focus_by_z(probe(z)?.view());
-                    sum.iter_mut().zip(scored).for_each(|(s, f)| *s += f);
-                    on_scored(z - lo + 1, hi - lo + 1);
-                }
-                sum.iter().map(|s| s / (hi - lo + 1) as f64).collect()
             }
         };
         Ok(CenterSweep {
