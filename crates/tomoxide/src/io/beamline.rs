@@ -11,7 +11,7 @@ use rust_hdf5::{H5Dataset, H5File};
 use tiff::decoder::{Decoder, DecodingResult};
 use tomoxide_dxchange as dx;
 
-use super::{before_after, read_f32_slice_into, DatasetReader};
+use super::{before_after, dims, read_f32_slice_into, DatasetReader};
 use crate::data::{Dataset, Frames, Layout, Tomo};
 use crate::error::{Error, Result};
 use crate::io::ChunkAux;
@@ -214,12 +214,12 @@ fn tiff_frame(path: &Path, swap: bool) -> Result<(usize, usize, Vec<f32>)> {
 fn frame_size(proj: &dx::Frames) -> Result<(usize, usize)> {
     match proj {
         dx::Frames::H5 { path, dataset, .. } => {
-            let shape = h5_dataset(path, &h5(path)?, dataset)?.shape();
+            let shape = dims(&h5_dataset(path, &h5(path)?, dataset)?)?;
             Ok((shape[1], shape[2]))
         }
         dx::Frames::H5Stack { path, group, names } => {
             let name = format!("{group}/{}", names[0]);
-            let shape = h5_dataset(path, &h5(path)?, &name)?.shape();
+            let shape = dims(&h5_dataset(path, &h5(path)?, &name)?)?;
             match shape[..] {
                 [.., h, w] => Ok((h, w)),
                 _ => Err(io(path, format!("{name} is not a frame"))),
@@ -286,7 +286,7 @@ impl LayoutReader {
                 index,
             } => {
                 let ds = h5_dataset(path, &h5(path)?, dataset)?;
-                let shape = ds.shape();
+                let shape = dims(&ds)?;
                 self.same_size(path, dataset, &shape[1..])?;
                 // One hyperslab for each run of consecutive frames.
                 let (mut a, mut done) = (0, 0);
@@ -313,7 +313,7 @@ impl LayoutReader {
                 for (name, out) in names.iter().zip(out.chunks_mut(per)) {
                     let name = format!("{group}/{name}");
                     let ds = h5_dataset(path, &f, &name)?;
-                    let shape = ds.shape();
+                    let shape = dims(&ds)?;
                     match shape[..] {
                         [h, w] => {
                             self.same_size(path, &name, &[h, w])?;

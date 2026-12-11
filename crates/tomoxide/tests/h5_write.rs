@@ -45,7 +45,11 @@ fn write_then_read_back_bit_exact() {
 
     let file = H5File::open(path.to_str().unwrap()).unwrap();
     let ds = file.dataset("exchange/data").unwrap();
-    assert_eq!(ds.shape(), vec![nz, ny, nx], "dataset shape");
+    assert_eq!(
+        ds.shape().unwrap(),
+        vec![nz as u64, ny as u64, nx as u64],
+        "dataset shape"
+    );
 
     // Row-major [z, y, x] must match the source volume exactly.
     let got: Vec<f32> = ds.read_raw::<f32>().unwrap();
@@ -125,7 +129,11 @@ fn write_chunks_fill_disjoint_ranges() {
 
     let file = H5File::open(dir.join("recon.h5").to_str().unwrap()).unwrap();
     let ds = file.dataset("exchange/data").unwrap();
-    assert_eq!(ds.shape(), vec![nz, ny, nx], "dataset shape");
+    assert_eq!(
+        ds.shape().unwrap(),
+        vec![nz as u64, ny as u64, nx as u64],
+        "dataset shape"
+    );
     let got: Vec<f32> = ds.read_raw::<f32>().unwrap();
     let expect: Vec<f32> = vol.array.iter().copied().collect();
     assert_eq!(got, expect, "disjoint-range fill not bit-exact");

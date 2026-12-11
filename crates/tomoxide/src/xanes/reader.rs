@@ -191,6 +191,7 @@ fn path_str(p: &Path) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::h5_dims;
     use rust_hdf5::H5File;
 
     /// Write a `[nz, ny, nx]` f32 volume at `/exchange/data` whose value encodes
@@ -201,7 +202,7 @@ mod tests {
         let group = file.create_group("exchange").unwrap();
         let ds = group
             .new_dataset::<f32>()
-            .shape([nz, ny, nx])
+            .shape(h5_dims(&[nz, ny, nx]))
             .create("data")
             .unwrap();
         let mut vals = vec![0.0f32; nz * ny * nx];

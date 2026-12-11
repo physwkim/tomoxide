@@ -286,6 +286,12 @@ fn dataset(f: &H5File, name: &str) -> Option<H5Dataset> {
     f.dataset(name.trim_start_matches('/')).ok()
 }
 
+/// The dimensions of a dataset.
+fn shape(ds: &H5Dataset, what: &str) -> Result<Vec<usize>> {
+    let dims = ds.shape().map_err(|e| Refused(format!("{what}: {e}")))?;
+    Ok(dims.into_iter().map(|d| d as usize).collect())
+}
+
 /// The values of a numeric dataset.
 fn numbers(ds: &H5Dataset, what: &str) -> Result<Vec<f64>> {
     let bad = |e: Hdf5Error| Refused(format!("{what}: {e}"));
@@ -309,7 +315,7 @@ fn scalar(f: &H5File, name: &str) -> Result<Option<f64>> {
 
 /// Every frame of the 3-D dataset `name` of the file at `path`.
 fn h5_frames(path: &Path, f: &H5File, name: &str) -> Result<Frames> {
-    match dataset(f, name).map(|d| d.shape()) {
+    match dataset(f, name).map(|d| shape(&d, name)).transpose()? {
         Some(shape) if shape.len() == 3 => Ok(Frames::H5 {
             path: path.to_path_buf(),
             dataset: name.trim_start_matches('/').to_string(),
@@ -333,8 +339,8 @@ fn aps_tomoscan(src: &Path, g: &Given) -> Result<Layout> {
     let frames = |name: &str, level: &str| -> Result<Option<Frames>> {
         let path = format!("{ex}/{name}");
         if let Some(ds) = dataset(&f, &path) {
-            let placeholder =
-                ds.shape().first() == Some(&1) && numbers(&ds, &path)?.iter().all(|v| *v == 0.0);
+            let placeholder = shape(&ds, &path)?.first() == Some(&1)
+                && numbers(&ds, &path)?.iter().all(|v| *v == 0.0);
             if !placeholder {
                 return h5_frames(src, &f, &path).map(Some);
             }

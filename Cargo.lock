@@ -1332,7 +1332,7 @@ dependencies = [
  "image",
  "ndarray",
  "png",
- "rust-hdf5",
+ "rust-hdf5 0.7.10",
  "rustfft",
  "serde_json",
  "thiserror",
@@ -1643,6 +1643,19 @@ dependencies = [
  "fearless_simd",
  "fearless_simd_macros",
  "flate2",
+ "zlib-rs",
+]
+
+[[package]]
+name = "rust-hdf5"
+version = "0.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d99fbda3a08597b27aa91e5e78d6f71a7eb406263bcee3f9b5521b2a39f9f20f"
+dependencies = [
+ "fearless_simd",
+ "fearless_simd_macros",
+ "flate2",
+ "libc",
  "rayon",
  "zlib-rs",
 ]
@@ -1999,7 +2012,7 @@ dependencies = [
  "orthoscopic",
  "pollster",
  "rayon",
- "rust-hdf5",
+ "rust-hdf5 0.8.4",
  "rustfft",
  "savgol-rs",
  "serde",
@@ -2029,7 +2042,7 @@ dependencies = [
 name = "tomoxide-dxchange"
 version = "0.15.0"
 dependencies = [
- "rust-hdf5",
+ "rust-hdf5 0.8.4",
 ]
 
 [[package]]

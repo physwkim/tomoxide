@@ -50,7 +50,7 @@ fn tif(path: &Path, base: u16, k: usize) {
 
 fn frames(g: &H5Group, name: &str, base: u16, n: usize) {
     g.new_dataset::<u16>()
-        .shape([n, H, W])
+        .shape([n as u64, H as u64, W as u64])
         .create(name)
         .unwrap()
         .write_raw::<u16>(&stack(base, n))
@@ -59,7 +59,7 @@ fn frames(g: &H5Group, name: &str, base: u16, n: usize) {
 
 fn numbers(g: &H5Group, name: &str, v: &[f64]) {
     g.new_dataset::<f64>()
-        .shape([v.len()])
+        .shape([v.len() as u64])
         .create(name)
         .unwrap()
         .write_raw::<f64>(v)
@@ -89,7 +89,7 @@ fn nexus_of(path: &Path, key: &[i32], angle: &[f64], all: &[u16]) {
         .create_group("data")
         .unwrap();
     data.new_dataset::<u16>()
-        .shape([key.len(), H, W])
+        .shape([key.len() as u64, H as u64, W as u64])
         .create("data")
         .unwrap()
         .write_raw::<u16>(all)
@@ -101,7 +101,7 @@ fn nexus_of(path: &Path, key: &[i32], angle: &[f64], all: &[u16]) {
         .create_group("image_key")
         .unwrap()
         .new_dataset::<i32>()
-        .shape([key.len()])
+        .shape([key.len() as u64])
         .create("image_key")
         .unwrap()
         .write_raw::<i32>(key)
@@ -165,7 +165,7 @@ fn als_h5(d: &Path) -> PathBuf {
     }
     let one = |name: String, base: u16, k: usize| {
         g.new_dataset::<u16>()
-            .shape([1, H, W])
+            .shape([1, H as u64, W as u64])
             .create(&name)
             .unwrap()
             .write_raw::<u16>(&frame(base, k))
@@ -474,7 +474,7 @@ fn frames_without_flats_or_darks_get_the_ones_that_change_nothing() {
         let f = H5File::create(&path).unwrap();
         let ex = f.create_group("exchange").unwrap();
         ex.new_dataset::<f32>()
-            .shape([4, H, W])
+            .shape([4, H as u64, W as u64])
             .create("data")
             .unwrap()
             .write_raw::<f32>(&as_f32(stack(PROJ, 4)))
@@ -523,7 +523,7 @@ fn a_tomoscan_file_without_frames_or_angles_takes_what_it_states_instead() {
         let ex = f.create_group("exchange3").unwrap();
         frames(&ex, "data", PROJ, 4);
         ex.new_dataset::<u16>()
-            .shape([1, H, W])
+            .shape([1, H as u64, W as u64])
             .create("data_white")
             .unwrap()
             .write_raw::<u16>(&[0; H * W])

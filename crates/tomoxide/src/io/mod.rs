@@ -393,7 +393,7 @@ pub fn read_h5_frame(
     let ds = file
         .dataset(key)
         .map_err(|e| Error::Io(format!("dataset {data_path}: {e}")))?;
-    let shape = ds.shape();
+    let shape = dims(&ds)?;
     let [n, ny, nx] = shape[..] else {
         return Err(Error::ShapeMismatch {
             expected: "[n, ny, nx] (3-D stack)".into(),
@@ -427,7 +427,7 @@ pub fn read_h5_band(
     let ds = file
         .dataset(key)
         .map_err(|e| Error::Io(format!("dataset {data_path}: {e}")))?;
-    let shape = ds.shape();
+    let shape = dims(&ds)?;
     let [n, ny, nx] = shape[..] else {
         return Err(Error::ShapeMismatch {
             expected: "[n, ny, nx] (3-D stack)".into(),
@@ -449,7 +449,8 @@ pub fn read_h5_band(
 /// writer formatted the group names — the caller parses the keys it wants.
 pub fn list_h5_datasets(path: &str) -> Result<Vec<String>> {
     let file = H5File::open(path).map_err(|e| Error::Io(format!("open {path}: {e}")))?;
-    Ok(file.dataset_names())
+    file.dataset_names()
+        .map_err(|e| Error::Io(format!("list {path}: {e}")))
 }
 
 /// Shape `(n, ny, nx)` of a 3-D HDF5 dataset — the metadata probe paired with
@@ -461,7 +462,7 @@ pub fn read_h5_sizes(path: &str, data_path: &str) -> Result<(usize, usize, usize
     let ds = file
         .dataset(key)
         .map_err(|e| Error::Io(format!("dataset {data_path}: {e}")))?;
-    let shape = ds.shape();
+    let shape = dims(&ds)?;
     let [n, ny, nx] = shape[..] else {
         return Err(Error::ShapeMismatch {
             expected: "[n, ny, nx] (3-D stack)".into(),
@@ -502,7 +503,7 @@ impl H5DxchangeReader {
 
     /// `/exchange/data` shape `[nproj, nz, nx]`, validated as 3-D.
     fn data_shape(&self) -> Result<[usize; 3]> {
-        let shape = self.required(dxchange::DATA)?.shape();
+        let shape = dims(&self.required(dxchange::DATA)?)?;
         match shape.as_slice() {
             &[nproj, nz, nx] => Ok([nproj, nz, nx]),
             other => Err(Error::ShapeMismatch {
@@ -573,11 +574,11 @@ impl DatasetReader for H5DxchangeReader {
     fn read_sizes(&mut self) -> Result<(usize, usize, usize, usize, usize)> {
         let [nproj, nz, nx] = self.data_shape()?;
         let nflat = match self.optional(dxchange::DATA_WHITE)? {
-            Some(ds) => ds.shape().first().copied().unwrap_or(0),
+            Some(ds) => dims(&ds)?.first().copied().unwrap_or(0),
             None => 0,
         };
         let ndark = match self.optional(dxchange::DATA_DARK)? {
-            Some(ds) => ds.shape().first().copied().unwrap_or(0),
+            Some(ds) => dims(&ds)?.first().copied().unwrap_or(0),
             None => 0,
         };
         Ok((nproj, nz, nx, nflat, ndark))
@@ -639,11 +640,11 @@ impl DatasetReader for H5DxchangeReader {
         let data = slab(&self.required(dxchange::DATA)?, nproj)?;
         let theta = self.read_theta()?;
         let flat = self.read_flat(&theta, |ds| {
-            slab(ds, ds.shape().first().copied().unwrap_or(0))
+            slab(ds, dims(ds)?.first().copied().unwrap_or(0))
         })?;
         let dark = match self.optional(dxchange::DATA_DARK)? {
             Some(ds) => {
-                let nd = ds.shape().first().copied().unwrap_or(0);
+                let nd = dims(&ds)?.first().copied().unwrap_or(0);
                 Some(Frames::new(slab(&ds, nd)?))
             }
             None => None,
@@ -697,11 +698,11 @@ impl DatasetReader for H5DxchangeReader {
         };
         let theta = self.read_theta()?;
         let flat = self.read_flat(&theta, |ds| {
-            slab(ds, ds.shape().first().copied().unwrap_or(0))
+            slab(ds, dims(ds)?.first().copied().unwrap_or(0))
         })?;
         let dark = match self.optional(dxchange::DATA_DARK)? {
             Some(ds) => {
-                let nd = ds.shape().first().copied().unwrap_or(0);
+                let nd = dims(&ds)?.first().copied().unwrap_or(0);
                 Some(Frames::new(slab(&ds, nd)?))
             }
             None => None,
@@ -726,7 +727,7 @@ fn linspace_inclusive(n: usize) -> Vec<f32> {
 
 /// Read a numeric dataset and reshape to a `[frame, row, col]` array.
 fn read_frames(ds: &H5Dataset, nz: usize, nx: usize) -> Result<Array3<f32>> {
-    let nframe = ds.shape().first().copied().unwrap_or(0);
+    let nframe = dims(ds)?.first().copied().unwrap_or(0);
     read_f32_array(ds, (nframe, nz, nx))
 }
 
@@ -852,12 +853,26 @@ fn read_f32_vec(ds: &H5Dataset) -> Result<Vec<f32>> {
     Ok(v)
 }
 
+/// `ds`'s dimensions as tomoxide indexes them; rust-hdf5 keeps them `u64`.
+fn dims(ds: &H5Dataset) -> Result<Vec<usize>> {
+    let shape = ds
+        .shape()
+        .map_err(|e| Error::Io(format!("{}: shape: {e}", ds.name())))?;
+    Ok(shape.into_iter().map(|d| d as usize).collect())
+}
+
+/// Hyperslab corners, extents and dataset shapes in rust-hdf5's `u64`.
+pub(crate) fn h5_dims(v: &[usize]) -> Vec<u64> {
+    v.iter().map(|&d| d as u64).collect()
+}
+
 /// Read an N-dimensional hyperslab (`starts`/`counts`) of a numeric HDF5
 /// dataset as `Vec<f32>` (C-order), casting from its on-disk dtype. Mirrors
 /// [`read_f32_vec`]'s dtype dispatch but via `read_slice` for out-of-core
 /// chunked reads. Kept as its own function (not folded with `read_f32_vec`) so
 /// the whole-dataset path stays untouched.
 fn read_f32_slice(ds: &H5Dataset, starts: &[usize], counts: &[usize]) -> Result<Vec<f32>> {
+    let (starts, counts) = (&h5_dims(starts), &h5_dims(counts));
     let dt = ds
         .datatype()
         .map_err(|e| Error::Io(format!("datatype: {e}")))?;
@@ -993,7 +1008,7 @@ fn read_f32_slice_into(
             ..
         } => {
             ensure_le(byte_order)?;
-            ds.read_slice_into::<f32>(out, starts, counts)
+            ds.read_slice_into::<f32>(out, &h5_dims(starts), &h5_dims(counts))
                 .map_err(|e| Error::Io(format!("read: {e}")))?;
             Ok(())
         }
@@ -1012,8 +1027,9 @@ fn read_f32_slice_into(
 fn ensure_le(byte_order: ByteOrder) -> Result<()> {
     match byte_order {
         ByteOrder::LittleEndian => Ok(()),
-        ByteOrder::BigEndian => Err(Error::Io(
-            "big-endian HDF5 datasets are not supported (read_raw does not byte-swap)".into(),
+        ByteOrder::BigEndian | ByteOrder::Vax => Err(Error::Io(
+            "big-endian and VAX-order HDF5 datasets are not supported (read_raw does not byte-swap)"
+                .into(),
         )),
     }
 }
@@ -1198,7 +1214,7 @@ impl H5Writer {
         // No `.chunk()` → contiguous, so write_slice hyperslabs are allowed.
         let dataset = group
             .new_dataset::<f32>()
-            .shape([nz, ny, nx])
+            .shape(h5_dims(&[nz, ny, nx]))
             .create("data")
             .map_err(|e| Error::Io(format!("create dataset /exchange/data: {e}")))?;
         for (name, value) in [
@@ -1284,7 +1300,7 @@ impl VolumeWriter for H5Writer {
         let write = |slab: &[f32]| {
             state
                 .dataset
-                .write_slice(&[start, 0, 0], &[cz, ny, nx], slab)
+                .write_slice(&h5_dims(&[start, 0, 0]), &h5_dims(&[cz, ny, nx]), slab)
                 .map_err(|e| Error::Io(format!("write /exchange/data[{start}..{end}]: {e}")))
         };
         match vol.array.as_slice() {

@@ -184,7 +184,7 @@ fn dxchange_reader_splits_the_flats_by_theta_white() {
         let put = |name: &str, a: &Array3<f32>| {
             let (n, nz, nx) = a.dim();
             g.new_dataset::<f32>()
-                .shape([n, nz, nx])
+                .shape([n as u64, nz as u64, nx as u64])
                 .create(name)
                 .unwrap()
                 .write_raw::<f32>(a.as_slice().unwrap())
@@ -192,7 +192,7 @@ fn dxchange_reader_splits_the_flats_by_theta_white() {
         };
         let angles = |name: &str, v: &[f32]| {
             g.new_dataset::<f32>()
-                .shape([v.len()])
+                .shape([v.len() as u64])
                 .create(name)
                 .unwrap()
                 .write_raw::<f32>(v)
