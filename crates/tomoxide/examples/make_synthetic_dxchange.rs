@@ -76,25 +76,25 @@ fn main() {
     let file = H5File::create(&out).expect("create h5");
     let g = file.create_group("exchange").expect("create /exchange");
     g.new_dataset::<f32>()
-        .shape([nproj, nz, nx])
+        .shape([nproj as u64, nz as u64, nx as u64])
         .create("data")
         .expect("create data")
         .write_raw::<f32>(&data)
         .expect("write data");
     g.new_dataset::<f32>()
-        .shape([1, nz, nx])
+        .shape([1, nz as u64, nx as u64])
         .create("data_white")
         .expect("create data_white")
         .write_raw::<f32>(&white)
         .expect("write data_white");
     g.new_dataset::<f32>()
-        .shape([1, nz, nx])
+        .shape([1, nz as u64, nx as u64])
         .create("data_dark")
         .expect("create data_dark")
         .write_raw::<f32>(&dark)
         .expect("write data_dark");
     g.new_dataset::<f32>()
-        .shape([nproj])
+        .shape([nproj as u64])
         .create("theta")
         .expect("create theta")
         .write_raw::<f32>(&theta)

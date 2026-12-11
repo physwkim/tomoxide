@@ -12,6 +12,7 @@ use ndarray::ArrayView3;
 use rust_hdf5::H5File;
 
 use crate::error::{Error, Result};
+use crate::io::h5_dims;
 
 /// Write `peak` (`(z, y, x)` fitted peak energies, NaN where unfit), the
 /// matching `edge_jump` volume (post-edge minus pre-edge absorption, the
@@ -37,7 +38,7 @@ pub fn write_peak_map_h5(
 
     // energies (E,).
     file.new_dataset::<f64>()
-        .shape([energies.len()])
+        .shape(h5_dims(&[energies.len()]))
         .create("energies")
         .map_err(|e| Error::Io(format!("create energies: {e}")))?
         .write_raw(energies)
@@ -46,7 +47,7 @@ pub fn write_peak_map_h5(
     // peak_energies (z, y, x) — logical (row-major) order matches the shape.
     let peak_flat: Vec<f64> = peak.iter().copied().collect();
     file.new_dataset::<f64>()
-        .shape([nz, ny, nx])
+        .shape(h5_dims(&[nz, ny, nx]))
         .create("peak_energies")
         .map_err(|e| Error::Io(format!("create peak_energies: {e}")))?
         .write_raw(&peak_flat)
@@ -56,7 +57,7 @@ pub fn write_peak_map_h5(
     // unconditionally by the Python viewer, so it is not optional.
     let edge_flat: Vec<f64> = edge_jump.iter().copied().collect();
     file.new_dataset::<f64>()
-        .shape([nz, ny, nx])
+        .shape(h5_dims(&[nz, ny, nx]))
         .create("edge_jump")
         .map_err(|e| Error::Io(format!("create edge_jump: {e}")))?
         .write_raw(&edge_flat)
@@ -69,7 +70,7 @@ pub fn write_peak_map_h5(
     // by construction; it is written only for downstream tools that expect it.
     let mask: Vec<u8> = peak_flat.iter().map(|v| u8::from(v.is_finite())).collect();
     file.new_dataset::<u8>()
-        .shape([nz, ny, nx])
+        .shape(h5_dims(&[nz, ny, nx]))
         .create("mask")
         .map_err(|e| Error::Io(format!("create mask: {e}")))?
         .write_raw(&mask)

@@ -16,6 +16,12 @@ All notable changes to this project are documented here. The format is based on
   per cent of a noisy stack's focus at half a pixel, so a focus search
   settled on whole pixels. Values differ from the spline's, most at a
   frame's edge; a roll is still a spline resampling.
+- **rust-hdf5 0.7.10 → 0.8.4.** 0.8 keeps dimensions as `u64`; `io`
+  converts them where it calls rust-hdf5, so tomoxide's API keeps `usize`.
+  An 800³ fourierrec streaming recon of a 1200-projection uint16 DXchange
+  file writes bit-identical data on the CPU backend and takes the same
+  1.5 s on one GPU. orthoscopic 0.1.0, behind `distortion`, still brings
+  0.7.10 into the build.
 
 ## [0.15.0] - 2026-11-28
 
