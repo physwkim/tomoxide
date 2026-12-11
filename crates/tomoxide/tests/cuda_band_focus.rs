@@ -123,7 +123,8 @@ fn band_focus_profile_is_the_moved_linerec_band() {
     .unwrap();
     let want = focus_by_z(rec.array.slice(s![z.0..=z.1, .., ..]));
 
-    let mut one = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, DEVICE).unwrap();
+    let mut one =
+        cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, Some(TILT), z, DEVICE).unwrap();
     let got = one.profile(&dy, &dx, center).unwrap();
     let band = one.band(&dy, &dx, center).unwrap();
     assert_eq!(band.dim(), (z.1 - z.0 + 1, N, N));
@@ -149,7 +150,7 @@ fn band_focus_profile_is_the_moved_linerec_band() {
 
     // 61 angles in chunks of at most two: 30 of two and one of one.
     std::env::set_var("TOMOXIDE_CUDA_MAX_FREE_BYTES", "1200000");
-    let many = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, DEVICE);
+    let many = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, Some(TILT), z, DEVICE);
     std::env::remove_var("TOMOXIDE_CUDA_MAX_FREE_BYTES");
     let mut many = many.unwrap();
     let got = many.profile(&dy, &dx, center).unwrap();
@@ -169,7 +170,8 @@ fn band_focus_profile_is_the_moved_linerec_band() {
 }
 
 /// Frames held on the host score and differentiate as frames held on the
-/// device do, with the angles in one chunk or in many.
+/// device do, with the angles in one chunk or in many, and so do frames held
+/// where they fit.
 #[test]
 fn band_focus_host_frames_score_as_device_frames() {
     let Some(cudab) = cuda_or_skip() else { return };
@@ -177,38 +179,45 @@ fn band_focus_host_frames_score_as_device_frames() {
     let (dy, dx) = shifts(&theta);
     let center = N as f32 / 2.0 + 3.8;
     let z = (depth / 4, 3 * depth / 4);
-    let host = cuda::BandFrames::Host;
+    let (host, auto) = (cuda::BandFrames::Host, cuda::BandFrames::Auto);
 
     let mut device =
-        cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, DEVICE).unwrap();
+        cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, Some(TILT), z, DEVICE).unwrap();
     let want = device.gradient(&dy, &dx, center).unwrap();
     let want_band = device.band(&dy, &dx, center).unwrap();
 
-    let one = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, host).unwrap();
+    let new =
+        |frames| cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, Some(TILT), z, frames);
+    let one = new(host).unwrap();
+    let fits = new(auto).unwrap();
+    // The 1.09 MB stack against 1.2 MB free: auto holds it on the host.
     std::env::set_var("TOMOXIDE_CUDA_MAX_FREE_BYTES", "1200000");
-    let many = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, host);
+    let many = new(host);
+    let overflows = new(auto);
     std::env::remove_var("TOMOXIDE_CUDA_MAX_FREE_BYTES");
-    for (name, mut bf) in [("one chunk", one), ("chunked", many.unwrap())] {
+    for (name, mut bf) in [
+        ("one chunk", one),
+        ("chunked", many.unwrap()),
+        ("auto, fitting", fits),
+        ("auto, not fitting", overflows.unwrap()),
+    ] {
         let got = bf.gradient(&dy, &dx, center).unwrap();
         let d = max_rel(&got.profile, &want.profile);
-        assert!(d < 1e-4, "{name}: host profile differs by {d:e} of peak");
+        assert!(d < 1e-4, "{name}: profile differs by {d:e} of peak");
         let d = max_rel(
             got.shift.as_slice().unwrap(),
             want.shift.as_slice().unwrap(),
         );
-        assert!(
-            d < 1e-4,
-            "{name}: host shift gradient differs by {d:e} of peak"
-        );
+        assert!(d < 1e-4, "{name}: shift gradient differs by {d:e} of peak");
         let d = (got.center - want.center).abs() / want.center.abs();
-        assert!(d < 1e-4, "{name}: host centre gradient differs by {d:e}");
+        assert!(d < 1e-4, "{name}: centre gradient differs by {d:e}");
         let band = bf.band(&dy, &dx, center).unwrap();
         let peak = want_band.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let d = (&band - &want_band)
             .iter()
             .fold(0.0f32, |m, v| m.max(v.abs()))
             / peak;
-        assert!(d < 1e-5, "{name}: host band differs by {d:e} of peak");
+        assert!(d < 1e-5, "{name}: band differs by {d:e} of peak");
     }
 }
 
@@ -224,7 +233,7 @@ fn band_focus_gradient_matches_finite_differences() {
         proj.view(),
         &theta,
         FILTER,
-        TILT,
+        Some(TILT),
         (depth / 4, 3 * depth / 4),
         DEVICE,
     )
@@ -272,14 +281,27 @@ fn band_focus_gradient_matches_finite_differences() {
 fn band_focus_refuses_bad_shapes() {
     let Some(cudab) = cuda_or_skip() else { return };
     let (proj, theta, depth) = frames(&cudab);
-    assert!(
-        cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, (0, depth), DEVICE).is_err()
-    );
-    assert!(
-        cuda::LaminoBandFocus::new(proj.view(), &theta[1..], FILTER, TILT, (0, 4), DEVICE).is_err()
-    );
+    assert!(cuda::LaminoBandFocus::new(
+        proj.view(),
+        &theta,
+        FILTER,
+        Some(TILT),
+        (0, depth),
+        DEVICE
+    )
+    .is_err());
+    assert!(cuda::LaminoBandFocus::new(
+        proj.view(),
+        &theta[1..],
+        FILTER,
+        Some(TILT),
+        (0, 4),
+        DEVICE
+    )
+    .is_err());
     let mut bf =
-        cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, (0, 4), DEVICE).unwrap();
+        cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, Some(TILT), (0, 4), DEVICE)
+            .unwrap();
     let (dy, dx) = shifts(&theta);
     assert!(bf.profile(&dy[1..], &dx, N as f32 / 2.0).is_err());
     assert!(bf.gradient(&dy, &dx[1..], N as f32 / 2.0).is_err());
@@ -303,7 +325,8 @@ fn band_focus_of_noise_does_not_depend_on_the_fraction_of_a_common_shift() {
     }
     let center = N as f32 / 2.0 + 3.5;
     let z = (depth / 4, 3 * depth / 4);
-    let mut bf = cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, TILT, z, DEVICE).unwrap();
+    let mut bf =
+        cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, Some(TILT), z, DEVICE).unwrap();
     let mut score = |d: f32| {
         let dx = vec![d; NPROJ];
         mean(&bf.profile(&vec![0.0; NPROJ], &dx, center - d).unwrap())
