@@ -149,28 +149,44 @@ static __device__ __forceinline__ void block_add(double *out, double s)
     }
 }
 
-// prof[z] += slice_focus's sum for slice z of `v` [nb][n][n]: gx² + gy² over
-// the pixels `mask` [n][n] keeps.
+// prof[2z], prof[2z + 1] += slice_focus's sums for slice z of `v` [nb][n][n],
+// Σ (gx² + gy²) and Σ √(gx² + gy²), over the pixels `mask` [n][n] keeps.
 static __global__ void focus_ker(double *prof, const float *v, const unsigned char *mask, int n)
 {
     int p = blockDim.x * blockIdx.x + threadIdx.x;
     int z = blockIdx.y;
-    double s = 0.0;
+    double s2 = 0.0;
     if (p < n * n && mask[p])
     {
         const float *img = v + (size_t)z * n * n;
         double gx = (double)(img[p + 1] - img[p - 1]);
         double gy = (double)(img[p + n] - img[p - n]);
-        s = gx * gx + gy * gy;
+        s2 = gx * gx + gy * gy;
     }
-    block_add(prof + z, s);
+    block_add(prof + 2 * z, s2);
+    __syncthreads(); // block_add's shared partials are read before they are reused
+    block_add(prof + 2 * z + 1, sqrt(s2));
 }
 
-// r = scale · d(Σ_z prof[z]) / d v: each kept pixel's gx reaches its x
-// neighbours with opposite signs, its gy its y neighbours. The mask keeps no
-// border pixel, so a kept neighbour's own neighbours are in the slice.
+// Kept pixel q's gradient (gx, gy) and its weight 2·c2 + c1/|∇(q)| in the
+// score's derivative, c2 and c1 the score's derivatives by the slice's
+// Σ|∇|² and Σ|∇|: the score moves by weight · (gx·dgx + gy·dgy) at q.
+static __device__ __forceinline__ float focus_w(const float *img, int q, int n, float c2, float c1,
+                                                float *gx, float *gy)
+{
+    *gx = img[q + 1] - img[q - 1];
+    *gy = img[q + n] - img[q - n];
+    float m = sqrtf(*gx * *gx + *gy * *gy);
+    return m > 0.0f ? 2.0f * c2 + c1 / m : 0.0f;
+}
+
+// r = d(score)/d v for a score of slice z's sums whose derivatives by them
+// are coef[2z] (by Σ|∇|²) and coef[2z + 1] (by Σ|∇|). Each kept pixel's gx
+// reaches its x neighbours with opposite signs, its gy its y neighbours. The
+// mask keeps no border pixel, so a kept neighbour's own neighbours are in the
+// slice.
 static __global__ void focus_grad_ker(float *r, const float *v, const unsigned char *mask,
-                                      float scale, int n)
+                                      const float *coef, int n)
 {
     int p = blockDim.x * blockIdx.x + threadIdx.x;
     int z = blockIdx.y;
@@ -178,16 +194,17 @@ static __global__ void focus_grad_ker(float *r, const float *v, const unsigned c
         return;
     int y = p / n, x = p - y * n;
     const float *img = v + (size_t)z * n * n;
-    float g = 0.0f;
+    float c2 = coef[2 * z], c1 = coef[2 * z + 1];
+    float g = 0.0f, gx, gy;
     if (x > 0 && mask[p - 1])
-        g += img[p] - img[p - 2];
+        g += focus_w(img, p - 1, n, c2, c1, &gx, &gy) * gx;
     if (x < n - 1 && mask[p + 1])
-        g -= img[p + 2] - img[p];
+        g -= focus_w(img, p + 1, n, c2, c1, &gx, &gy) * gx;
     if (y > 0 && mask[p - n])
-        g += img[p] - img[p - 2 * n];
+        g += focus_w(img, p - n, n, c2, c1, &gx, &gy) * gy;
     if (y < n - 1 && mask[p + n])
-        g -= img[p + 2 * n] - img[p];
-    r[(size_t)z * n * n + p] = scale * g;
+        g -= focus_w(img, p + n, n, c2, c1, &gx, &gy) * gy;
+    r[(size_t)z * n * n + p] = g;
 }
 
 // out[t][k] += Σ_voxels r · (h_k at angle t, read as backprojection_ker reads
@@ -316,7 +333,7 @@ extern "C" int tomoxide_bf_move(void *mover, void *m, void *dmx, void *dmy, cons
     return (int)cudaGetLastError();
 }
 
-// `prof` [nb] (pre-zeroed doubles) += focus_ker's sums. Returns cudaGetLastError().
+// `prof` [nb][2] (pre-zeroed doubles) += focus_ker's sums. Returns cudaGetLastError().
 extern "C" int tomoxide_bf_focus(void *prof, const void *v, const void *mask, int nb, int n,
                                  void *stream)
 {
@@ -327,14 +344,15 @@ extern "C" int tomoxide_bf_focus(void *prof, const void *v, const void *mask, in
     return (int)cudaGetLastError();
 }
 
-// `r` [nb][n][n] = focus_grad_ker's. Returns cudaGetLastError().
-extern "C" int tomoxide_bf_focus_grad(void *r, const void *v, const void *mask, float scale,
+// `r` [nb][n][n] = focus_grad_ker's, `coef` [nb][2] floats on the device.
+// Returns cudaGetLastError().
+extern "C" int tomoxide_bf_focus_grad(void *r, const void *v, const void *mask, const void *coef,
                                       int nb, int n, void *stream)
 {
     int block = 256;
     dim3 grid((unsigned)((n * n + block - 1) / block), (unsigned)nb, 1);
     focus_grad_ker<<<grid, block, 0, (cudaStream_t)stream>>>(
-        (float *)r, (const float *)v, (const unsigned char *)mask, scale, n);
+        (float *)r, (const float *)v, (const unsigned char *)mask, (const float *)coef, n);
     return (int)cudaGetLastError();
 }
 

@@ -295,10 +295,10 @@ impl LaminoView {
                 self.center_plot.update_curve_data(h, &curve);
             }
             None => {
-                self.center_curve = Some(
-                    self.center_plot
-                        .add_curve_data_with_legend(&curve, "mean |∇|² in a 0.92-FOV disk"),
-                );
+                self.center_curve = Some(self.center_plot.add_curve_data_with_legend(
+                    &curve,
+                    "mean|∇|² · (√mean|∇|² / mean|∇| − 2/√π) in a 0.92-FOV disk",
+                ));
             }
         }
         let sweep = Sweep {

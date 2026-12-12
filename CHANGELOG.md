@@ -8,6 +8,14 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- **Breaking: `slice_focus`, and with it every centre sweep, tilt scan and
+  `cuda::LaminoBandFocus`, weighs the gradient energy mean |∇|² by how much
+  more concentrated the gradient is than white noise's,
+  `√mean|∇|² / mean|∇| − 2/√π`, none below 0
+  (`recon::center::focus_of_sums`).** In a half-turn scan a wrong axis moves
+  a round sample whole and draws bands across the empty field; the energy
+  counted the bands, so centre sweeps of three TXM scans ran to the end of
+  their range. Noise scores 0 at any level.
 - **Breaking: analytic reconstructions weigh each projection by its share
   of the turn (`Geometry::angle_weights`).** Every projection weighed alike,
   so angles not evenly spaced over-counted where frames bunch; a scan whose

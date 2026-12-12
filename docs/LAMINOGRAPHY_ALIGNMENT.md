@@ -120,9 +120,15 @@ scoring are load-bearing; both were learned by getting them wrong first.
   `recon::center::SampleBand` in the library). The mapping lands on the measured
   spikes to ~1 px: carrying the 44° band predicts 836 / — / 957.
 
-Focus score per slice: mean `|∇|²` inside a 0.92-FOV disk; take the mean over
+Focus score per slice, inside a 0.92-FOV disk: the gradient energy
+`mean|∇|²` weighed by how much more concentrated the gradient is than white
+noise's, `√mean|∇|² / mean|∇| − 2/√π` and none below 0; take the mean over
 the band. Correct geometry sharpens every slice the sample is on; wrong
-geometry blurs them all. The best single slice is not the score: each slice
+geometry blurs them all. The focus values and curves this document reports
+were measured with the energy alone, the score until a half-turn TXM scan
+defeated it: there a wrong axis moves a round sample whole, edges still
+sharp, and draws bands across the empty field that raise the energy but
+spread the gradient. The best single slice is not the score: each slice
 peaks at its own candidate by what it holds (on a phantom rolled 2°, single
 slices peak from 1.1° to 2.6° and the best one at 2.4°; their mean, at 2.0°).
 The centre sweep takes the same mean (`PreppedStack::center_sweep`): on a
