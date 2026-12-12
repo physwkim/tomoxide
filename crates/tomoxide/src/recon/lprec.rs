@@ -555,6 +555,22 @@ pub(crate) fn build_grids(n: usize, nproj: usize, fft: &dyn Fft) -> Result<LpGri
     })
 }
 
+/// lprec's log-polar grid is `nproj` evenly spaced angles over [0, π) and
+/// reads none of the scan's: other angles, uneven ones among them, it would
+/// reconstruct as if they were those.
+pub(crate) fn require_even_half_turn(angles: &[f32]) -> Result<()> {
+    let n = angles.len();
+    let even = n >= 2
+        && (std::f32::consts::PI / (angles[1] - angles[0]).abs()).round() as usize == n
+        && crate::geometry::angle_weights(angles, crate::geometry::Beam::Parallel).is_none();
+    if !even {
+        return Err(Error::InvalidParam(
+            "lprec requires equally spaced angles spanning [0, π)".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Log-polar reconstruction of every slice of a **pre-filtered** sinogram.
 pub fn lprec(sino: &Tomo<f32>, geom: &Geometry, n: usize, fft: &dyn Fft) -> Result<Array3<f32>> {
     let b = sino.as_layout(Layout::Sinogram);
@@ -569,14 +585,7 @@ pub fn lprec(sino: &Tomo<f32>, geom: &Geometry, n: usize, fft: &dyn Fft) -> Resu
             "lprec requires square geometry with detector width == grid size (got n={n}, ncols={nd})"
         )));
     }
-    let angles = &geom.angles.0;
-    let dth = (angles[1] - angles[0]).abs();
-    let nproj_test = (std::f32::consts::PI / dth).round() as usize;
-    if nproj_test != nang {
-        return Err(Error::InvalidParam(
-            "lprec requires equally spaced angles spanning [0, π)".into(),
-        ));
-    }
+    require_even_half_turn(&geom.angles.0)?;
 
     let grids = build_grids(n, nang, fft)?;
     let (ntheta, nrho) = (grids.ntheta, grids.nrho);

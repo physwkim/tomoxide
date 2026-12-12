@@ -567,12 +567,14 @@ unsafe extern "C" {
     /// `cfunc_filter(nproj, nz, n)` — `n` is the padded width `ne`.
     pub fn tomoxide_filter_new(nproj: usize, nz: usize, n: usize) -> *mut c_void;
     /// `filter(g, w, stream)` — in-place R2C → ×w → C2R on the padded real
-    /// sinogram `g` `[nz, nproj, ne]`; `w` is complex `[nz, ne/2+1]` (device).
+    /// sinogram `g` `[nz, nproj, ne]`; `w` is complex `[nz, ne/2+1]` (device);
+    /// `wang` is projection `p`'s weight at `wang[p]` (device), or null.
     #[must_use]
     pub fn tomoxide_filter_apply(
         handle: *mut c_void,
         g: *mut c_void,
         w: *const c_void,
+        wang: *const f32,
         stream: *mut c_void,
     ) -> i32;
     pub fn tomoxide_filter_free(handle: *mut c_void);
@@ -1039,6 +1041,7 @@ unsafe extern "C" {
         handle: *mut c_void,
         g: *mut c_void,
         w: *const c_void,
+        wang: *const f32,
         stream: *mut c_void,
     ) -> i32;
     pub fn tomoxide_filter_fp16_free(handle: *mut c_void);
@@ -1206,11 +1209,14 @@ unsafe extern "C" {
     ) -> i32;
     /// Multiply complex lines `[nlines, ne]` by the per-bin filter weights
     /// `filt [ne]` (ramp folded with the FBP apodisation window) and the
-    /// rotation-center phase.
+    /// rotation-center phase; and line `l` by `wang[l / per]`, the weight of
+    /// its projection, unless `wang` is null.
     #[must_use]
     pub fn tomoxide_lam_ramp_mul(
         buf: *mut c_void,
         filt: *const f32,
+        wang: *const f32,
+        per: i32,
         nlines: i64,
         ne: i32,
         shift: f32,

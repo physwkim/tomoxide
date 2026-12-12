@@ -769,6 +769,13 @@ pub fn lamino(
     // USFFT operators.
     let mut filtered = proj.to_vec();
     ramp_filter_detw(&mut filtered, nproj, deth, detw, filter, fft)?;
+    if let Some(w) =
+        crate::geometry::angle_weights(theta, crate::geometry::Beam::Laminography { phi })
+    {
+        for (frame, w) in filtered.chunks_exact_mut(deth * detw).zip(w) {
+            frame.iter_mut().for_each(|v| *v *= w);
+        }
+    }
     let p22 = fft2d_fwd(&filtered, nproj, deth, detw, fft)?;
     let p11 = usfft2d_adj(&p22, detw, n, deth, nproj, detw, theta, phi, fft)?;
     let p00 = usfft1d_adj(&p11, detw, n, rh, deth, phi, fft)?;

@@ -130,6 +130,11 @@ impl Geometry {
         }
     }
 
+    /// [`angle_weights`] of these angles under this beam.
+    pub fn angle_weights(&self) -> Option<Vec<f32>> {
+        angle_weights(&self.angles.0, self.beam)
+    }
+
     /// Where every projection saw the sample, slice by slice, in a `depth`-deep
     /// reconstruction. A voxel at radius `r` from the rotation axis and height
     /// `h = z − depth/2` reaches detector row `h·cos t ± r·sin t` from the
@@ -172,6 +177,63 @@ impl Geometry {
             .collect();
         Ok(ValidFov { r_lateral, radius })
     }
+}
+
+/// Each projection's share of the angular integral an analytic
+/// reconstruction sums, the even share `period / n` being 1: half the angle
+/// to each neighbour, the turn closing at π in a parallel-beam half turn
+/// (θ + π is the same ray reversed) and at 2π otherwise. Even shares are
+/// right only for evenly spaced angles: angles stretched or shrunk leave
+/// the seam between the last frame and the first wider or narrower than
+/// the steps. A gap over four median steps is a wedge no frame sampled, not
+/// a step, and counts as one median step. `None` when every share is within
+/// 1e-3 of 1, as evenly spaced f32 angles are (their shares miss 1 by
+/// ~1e-5): those are reconstructed exactly as before.
+pub fn angle_weights(a: &[f32], beam: Beam) -> Option<Vec<f32>> {
+    let n = a.len();
+    if n < 3 || a.iter().any(|t| !t.is_finite()) {
+        return None;
+    }
+    let lo = f64::from(a.iter().copied().fold(f32::INFINITY, f32::min));
+    let hi = f64::from(a.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+    let step = (hi - lo) / (n - 1) as f64;
+    let pi = std::f64::consts::PI;
+    let period = if beam == Beam::Parallel && hi - lo < pi + step / 2.0 {
+        pi
+    } else {
+        2.0 * pi
+    };
+    let x: Vec<f64> = a
+        .iter()
+        .map(|&t| (f64::from(t) - lo).rem_euclid(period))
+        .collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&i, &j| x[i].total_cmp(&x[j]));
+    // gap[j]: from the j-th angle in order to the next, the last wrapping.
+    let gap: Vec<f64> = (0..n)
+        .map(|j| {
+            let next = if j + 1 < n {
+                x[order[j + 1]]
+            } else {
+                x[order[0]] + period
+            };
+            next - x[order[j]]
+        })
+        .collect();
+    let mut sorted = gap.clone();
+    sorted.sort_by(f64::total_cmp);
+    let median = sorted[n / 2];
+    if median <= 0.0 {
+        return None;
+    }
+    let counted = |g: f64| if g > 4.0 * median { median } else { g };
+    let mut share = vec![0.0f64; n];
+    for j in 0..n {
+        share[order[j]] = (counted(gap[(j + n - 1) % n]) + counted(gap[j])) / 2.0;
+    }
+    let mean = share.iter().sum::<f64>() / n as f64;
+    let w: Vec<f32> = share.iter().map(|s| (s / mean) as f32).collect();
+    w.iter().any(|w| (w - 1.0).abs() > 1e-3).then_some(w)
 }
 
 /// From [`Geometry::valid_fov`]: the disk about the rotation axis — the
@@ -250,5 +312,72 @@ mod tests {
         assert_eq!(fov.radius[4], 0.0);
         g.beam = Beam::Cone { source_dist: 1.0 };
         assert!(matches!(g.valid_fov(60), Err(Error::InvalidParam(_))));
+    }
+
+    fn turn(beam: Beam, theta: Vec<f32>) -> Geometry {
+        Geometry {
+            beam,
+            ..Geometry::parallel(Angles(theta), 8, 8, 1.0)
+        }
+    }
+
+    #[test]
+    fn evenly_spaced_angles_and_a_wedge_have_no_weights() {
+        use std::f32::consts::PI;
+        let lam = Beam::laminography(20.0);
+        assert_eq!(
+            turn(Beam::Parallel, Angles::uniform(181, 0.0, PI).0).angle_weights(),
+            None
+        );
+        assert_eq!(
+            turn(Beam::Parallel, Angles::uniform(571, 0.0, 2.0 * PI).0).angle_weights(),
+            None
+        );
+        assert_eq!(
+            turn(lam, Angles::uniform(571, 0.0, 2.0 * PI).0).angle_weights(),
+            None
+        );
+        // 120° of a half turn: the 60° no frame saw counts as one step.
+        assert_eq!(
+            turn(Beam::Parallel, Angles::uniform(120, 0.0, PI * 2.0 / 3.0).0).angle_weights(),
+            None
+        );
+    }
+
+    /// A 360° scan whose stage turned 1% further, listed last frame first:
+    /// every step is 1.01 of an even one, and the seam between the last frame
+    /// and the first takes the rest of the turn.
+    #[test]
+    fn a_stretched_turn_weighs_the_frames_at_its_seam_by_what_it_leaves() {
+        let n = 90;
+        let even = 2.0 * std::f64::consts::PI / n as f64;
+        let theta: Vec<f32> = (0..n)
+            .rev()
+            .map(|k| (k as f64 * even * 1.01) as f32)
+            .collect();
+        let w = turn(Beam::laminography(20.0), theta)
+            .angle_weights()
+            .unwrap();
+        let seam = (1.01 + (n as f64 - (n - 1) as f64 * 1.01)) / 2.0;
+        for (k, &w) in w.iter().enumerate() {
+            let want = if k == 0 || k == n - 1 { seam } else { 1.01 };
+            assert!(
+                (f64::from(w) - want).abs() < 1e-4,
+                "{k}: {w} against {want}"
+            );
+        }
+    }
+
+    /// 0..=π: the two ends see the same ray reversed and share one step.
+    #[test]
+    fn a_half_turn_that_closes_on_its_first_ray_halves_both_ends() {
+        let n = 180;
+        let theta: Vec<f32> = (0..=n)
+            .map(|k| k as f32 * std::f32::consts::PI / n as f32)
+            .collect();
+        let w = turn(Beam::Parallel, theta).angle_weights().unwrap();
+        let inner = (n + 1) as f32 / n as f32;
+        assert!((w[1] - inner).abs() < 1e-4 && (w[n - 1] - inner).abs() < 1e-4);
+        assert!((w[0] - inner / 2.0).abs() < 1e-4 && (w[n] - inner / 2.0).abs() < 1e-4);
     }
 }

@@ -132,6 +132,7 @@ pub fn gridrec(sino: &Tomo<f32>, geom: &Geometry, n: usize, fft: &dyn Fft) -> Re
     // carried a matching empirical ×2; removing the ramp doubling let it go too,
     // keeping the fbp/gridrec pin at ≈1 while both drop to μ.)
     let ramp_scale = std::f32::consts::PI / nang as f32;
+    let weights = geom.angle_weights();
     // Precompute the deapodization profile (separable). `apod` is only the
     // sinc-form shape; the true Kaiser–Bessel Fourier pair carries a
     // W/I₀(β) constant per axis (Jackson et al.) — without it the division
@@ -185,9 +186,10 @@ pub fn gridrec(sino: &Tomo<f32>, geom: &Geometry, n: usize, fft: &dyn Fft) -> Re
         let half = m as f32 / 2.0;
         for ia in 0..nang {
             let (c, s) = trig[ia];
+            let scale = weights.as_ref().map_or(ramp_scale, |w| w[ia] * ramp_scale);
             for k in 0..pad {
                 let r = rho[k];
-                let ramp = r.abs() * ramp_scale;
+                let ramp = r.abs() * scale;
                 if ramp == 0.0 {
                     continue;
                 }

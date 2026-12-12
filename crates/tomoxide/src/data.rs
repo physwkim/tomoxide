@@ -96,6 +96,19 @@ impl<T: Clone> Tomo<T> {
     }
 }
 
+impl Tomo<f32> {
+    /// Multiply projection `k` by `w[k]`, one weight per angle.
+    pub fn weigh_angles(&mut self, w: &[f32]) {
+        let axis = match self.layout {
+            Layout::Projection => ndarray::Axis(0),
+            Layout::Sinogram => ndarray::Axis(1),
+        };
+        for (mut lane, &w) in self.array.axis_iter_mut(axis).zip(w) {
+            lane.mapv_inplace(|v| v * w);
+        }
+    }
+}
+
 /// A reconstructed 3-D volume, axes `[z(row), y, x]`.
 #[derive(Clone, Debug)]
 pub struct Volume<T = f32> {

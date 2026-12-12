@@ -139,7 +139,17 @@ fn single_slice(engine: &Engine, fx: &Fixture, algorithm: Algorithm, z: usize) -
 
 fn check_single_slice_matches_whole(algorithm: Algorithm, min_r: f32) {
     let Some(engine) = cuda_engine() else { return };
-    let fx = fixture();
+    let mut fx = fixture();
+    if algorithm == Algorithm::Lprec {
+        // lprec reads its own half-open [0, π) grid and refuses other angles; the
+        // fixture's are endpoint-inclusive (as in tests/cuda_lprec_streaming.rs).
+        let n = fx.geom.angles.len();
+        fx.geom.angles = Angles(
+            (0..n)
+                .map(|i| std::f32::consts::PI * i as f32 / n as f32)
+                .collect(),
+        );
+    }
     let whole = whole_reference(&engine, &fx, algorithm);
     let z = fx.nz / 2;
     let one = single_slice(&engine, &fx, algorithm, z);

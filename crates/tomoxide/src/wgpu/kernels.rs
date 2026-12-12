@@ -1190,14 +1190,7 @@ impl WgpuBackend {
                 "lprec requires square geometry with detector width == grid size (got n={n})"
             )));
         }
-        let angles = &geom.angles.0;
-        let dth = (angles[1] - angles[0]).abs();
-        let nproj_test = (std::f32::consts::PI / dth).round() as usize;
-        if nproj_test != nang {
-            return Err(Error::InvalidParam(
-                "lprec requires equally spaced angles spanning [0, π)".into(),
-            ));
-        }
+        crate::recon::lprec::require_even_half_turn(&geom.angles.0)?;
 
         // Precompute the log-polar grids on the host, reusing the CPU port's
         // builder (its precompute FFTs run on the CpuBackend's Fft).
@@ -1412,6 +1405,19 @@ impl crate::backend::AnalyticReconstruct for WgpuBackend {
         params: &crate::params::ReconParams,
     ) -> Result<Volume<f32>> {
         use crate::params::Algorithm;
+        // The filter is linear per projection: weighing before it weighs the sum.
+        let weighted;
+        let sino = match geom.angle_weights() {
+            Some(w) => {
+                weighted = {
+                    let mut t = sino.clone();
+                    t.weigh_angles(&w);
+                    t
+                };
+                &weighted
+            }
+            None => sino,
+        };
         let ncols = sino.n_cols();
         let n = params.num_gridx.unwrap_or(ncols);
         let nz = sino.n_rows();
