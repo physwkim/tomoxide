@@ -3691,7 +3691,10 @@ mod cuda_impl {
         vol: DevBuf,
         /// The band score's derivative by `vol`.
         resid: DevBuf,
+        /// Each slice's Σ|∇|² and Σ|∇|, `[nb, 2]` f64.
         prof: DevBuf,
+        /// The band score's derivatives by those sums, `[nb, 2]` f32.
+        coef: DevBuf,
         dots: DevBuf,
         /// One angle chunk's moved frames and their shift derivatives, `[rows,
         /// len, n]`, and the padded frames the filter works in.
@@ -3878,7 +3881,8 @@ mod cuda_impl {
             let dsz = std::mem::size_of::<f64>();
             let vol = DevBuf::new(nb * n * n * fsz)?;
             let resid = DevBuf::new(nb * n * n * fsz)?;
-            let prof = DevBuf::new(nb * dsz)?;
+            let prof = DevBuf::new(2 * nb * dsz)?;
+            let coef = DevBuf::new(2 * nb * fsz)?;
             let dots = DevBuf::new(3 * nproj * dsz)?;
             let shift = DevBuf::new(2 * nproj * fsz)?;
             let w_dev = DevBuf::new(rows * nfreq * 2 * fsz)?;
@@ -3973,6 +3977,7 @@ mod cuda_impl {
                 vol,
                 resid,
                 prof,
+                coef,
                 dots,
                 m,
                 dmx,
@@ -4008,18 +4013,27 @@ mod cuda_impl {
             center: f32,
         ) -> Result<super::BandFocusGradient> {
             self.reconstruct(dy, dx, center)?;
-            let profile = self.focus()?;
+            let sums = self.sums()?;
+            let profile = self.profile_of(&sums);
+            // The score is the profile's mean.
+            let k = 1.0 / self.nb as f64;
+            let coef: Vec<f32> = sums
+                .iter()
+                .flat_map(|&[s2, s1]| {
+                    crate::recon::center::focus_of_sums_grad(s2, s1, self.cnt)
+                        .map(|d| (k * d) as f32)
+                })
+                .collect();
+            self.coef.copy_from_host_f32(&coef)?;
             let null = std::ptr::null_mut::<c_void>();
             let (nb, n) = (self.nb as i32, self.n as i32);
-            // The score is the profile's mean, each slice's sum over `cnt` pixels.
-            let scale = 2.0 / (self.nb * self.cnt) as f32;
             unsafe {
                 ck(
                     ffi::tomoxide_bf_focus_grad(
                         self.resid.ptr,
                         self.vol.ptr,
                         self.mask.ptr,
-                        scale,
+                        self.coef.ptr,
                         nb,
                         n,
                         null,
@@ -4156,6 +4170,18 @@ mod cuda_impl {
 
         /// slice_focus of each slice of `vol`.
         fn focus(&self) -> Result<Vec<f64>> {
+            Ok(self.profile_of(&self.sums()?))
+        }
+
+        /// slice_focus of each slice from its [`sums`](Self::sums).
+        fn profile_of(&self, sums: &[[f64; 2]]) -> Vec<f64> {
+            sums.iter()
+                .map(|&[s2, s1]| crate::recon::center::focus_of_sums(s2, s1, self.cnt))
+                .collect()
+        }
+
+        /// Each slice of `vol`'s Σ|∇|² and Σ|∇| over the focus disk.
+        fn sums(&self) -> Result<Vec<[f64; 2]>> {
             unsafe {
                 ck(
                     ffi::tomoxide_cuda_memset(self.prof.ptr, 0, self.prof.bytes),
@@ -4174,13 +4200,8 @@ mod cuda_impl {
                 )?;
                 ck(ffi::tomoxide_cuda_sync(), "sync")?;
             }
-            let cnt = self.cnt as f64;
-            Ok(self
-                .prof
-                .to_host_f64(self.nb)?
-                .into_iter()
-                .map(|a| a / cnt)
-                .collect())
+            let prof = self.prof.to_host_f64(2 * self.nb)?;
+            Ok(prof.as_chunks::<2>().0.to_vec())
         }
 
         /// Frames `a0 .. a0 + len` moved by this evaluation's shifts into `m`,

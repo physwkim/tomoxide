@@ -286,8 +286,9 @@ unsafe extern "C" {
         ds: *mut c_void,
         stream: *mut c_void,
     ) -> i32;
-    /// `prof` `[nb]` (pre-zeroed f64) += each slice of `v` `[nb, n, n]`'s
-    /// `slice_focus` sum over the pixels `mask` `[n, n]` (u8) keeps.
+    /// `prof` `[nb, 2]` (pre-zeroed f64) += each slice of `v` `[nb, n, n]`'s
+    /// `slice_focus` sums, Σ|∇|² and Σ|∇|, over the pixels `mask` `[n, n]`
+    /// (u8) keeps.
     #[must_use]
     pub fn tomoxide_bf_focus(
         prof: *mut c_void,
@@ -297,13 +298,14 @@ unsafe extern "C" {
         n: i32,
         stream: *mut c_void,
     ) -> i32;
-    /// `r` `[nb, n, n]` = `scale` × the derivative of those sums over `v`.
+    /// `r` `[nb, n, n]` = the derivative over `v` of a score of those sums
+    /// whose derivatives by them are `coef` `[nb, 2]` (f32, on the device).
     #[must_use]
     pub fn tomoxide_bf_focus_grad(
         r: *mut c_void,
         v: *const c_void,
         mask: *const c_void,
-        scale: f32,
+        coef: *const c_void,
         nb: i32,
         n: i32,
         stream: *mut c_void,

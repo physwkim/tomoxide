@@ -227,9 +227,24 @@ fn ring_center_from_profile(prof: &[f32], nx: usize) -> RingCenter {
     }
 }
 
-/// Focus of one reconstructed slice: mean |∇|² inside a 0.92-FOV disk. This is
-/// the score `docs/LAMINOGRAPHY_ALIGNMENT.md` §2 prescribes, and what
+/// Focus of one reconstructed slice inside a 0.92-FOV disk: its gradient
+/// energy mean |∇|², weighed by how much more concentrated the gradient is
+/// than white noise's, √(mean |∇|²) / mean |∇| − 2/√π ([`focus_of_sums`]).
+/// This is the score `docs/LAMINOGRAPHY_ALIGNMENT.md` §2 prescribes, and what
 /// [`lamino_tilt_scan`] averages over the scored slices.
+///
+/// The energy alone was the score until a half-turn scan defeated it: there a
+/// wrong axis moves a round sample whole, its edges still sharp, and draws
+/// bands from it across the empty field. The energy counts the bands: on five
+/// sample slices of two TXM scans it rose to within 2 px of the end of a sweep
+/// 60 px either side of the axis. The bands spread the gradient over more
+/// pixels, which the weight counts against them, and the same sweeps peak
+/// within 3 px of the axis read by eye. The weight alone is no score: blind
+/// to how much gradient there is, it ranks a noiseless phantom's near-empty
+/// slice, or a tilt that smears the phantom over more slices, above the sharp
+/// one. White noise scores 0 at any level, as an empty slice does, and so
+/// does a slice whose gradient is spread more evenly than noise's, a ramp or
+/// a texture at the pixel pitch: below 0, blur would raise its score.
 ///
 /// The disk is not cosmetic. Reconstruction geometry decides where the
 /// back-projection sampling leaves the detector, so the ring outside the
@@ -243,7 +258,7 @@ pub fn slice_focus(img: &ndarray::ArrayView2<f32>) -> f64 {
     }
     let (cy, cx) = (ny as f32 / 2.0, nx as f32 / 2.0);
     let r2 = (0.46 * nx.min(ny) as f32).powi(2); // 0.92 FOV across
-    let (mut acc, mut cnt) = (0.0f64, 0usize);
+    let (mut s2, mut s1, mut cnt) = (0.0f64, 0.0f64, 0usize);
     for y in 1..ny - 1 {
         for x in 1..nx - 1 {
             if (x as f32 - cx).powi(2) + (y as f32 - cy).powi(2) >= r2 {
@@ -251,11 +266,39 @@ pub fn slice_focus(img: &ndarray::ArrayView2<f32>) -> f64 {
             }
             let gx = (img[[y, x + 1]] - img[[y, x - 1]]) as f64;
             let gy = (img[[y + 1, x]] - img[[y - 1, x]]) as f64;
-            acc += gx * gx + gy * gy;
+            let g2 = gx * gx + gy * gy;
+            s2 += g2;
+            s1 += g2.sqrt();
             cnt += 1;
         }
     }
-    acc / cnt.max(1) as f64
+    focus_of_sums(s2, s1, cnt)
+}
+
+/// [`slice_focus`] from a slice's sums over the `cnt` pixels it scores:
+/// `s2 = Σ |∇|²`, `s1 = Σ |∇|`. |∇| of white noise is Rayleigh, whose
+/// √(mean |∇|²) / mean |∇| is 2/√π.
+pub fn focus_of_sums(s2: f64, s1: f64, cnt: usize) -> f64 {
+    let n = cnt as f64;
+    if s1 > 0.0 {
+        s2 / n * ((n * s2).sqrt() / s1 - std::f64::consts::FRAC_2_SQRT_PI).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// [`focus_of_sums`]'s derivatives by `s2` and `s1`; 0 where it is 0.
+pub fn focus_of_sums_grad(s2: f64, s1: f64, cnt: usize) -> [f64; 2] {
+    let n = cnt as f64;
+    let ratio = if s1 > 0.0 { (n * s2).sqrt() / s1 } else { 0.0 };
+    if ratio > std::f64::consts::FRAC_2_SQRT_PI {
+        [
+            (1.5 * ratio - std::f64::consts::FRAC_2_SQRT_PI) / n,
+            -s2 * ratio / (n * s1),
+        ]
+    } else {
+        [0.0, 0.0]
+    }
 }
 
 /// [`slice_focus`] of every slice along axis 0, in order: a volume's
@@ -530,8 +573,8 @@ pub fn judge_sweep(cands: &[f32], score: &[f64]) -> Option<SweepVerdict> {
 /// Where the sample sits, as a z-band of one reconstruction — the prior
 /// [`lamino_tilt_scan`] scores inside instead of over the whole volume.
 ///
-/// The whole volume is not scorable on real data: [`slice_focus`] is mean |∇|²,
-/// and measurement on the aligned pouch scan says that ranks a pure-noise plane
+/// The whole volume is not scorable on real data: [`slice_focus`] was mean |∇|²,
+/// and measurement on the aligned pouch scan said that ranks a pure-noise plane
 /// **1.7×** above the plane the sample is actually on (z=310 at 1.95e-5 against
 /// the eye-confirmed electrode at z=899, 1.15e-5). A score over every slice is
 /// therefore mostly noise at every candidate, and the curve it produces is exactly
@@ -651,7 +694,7 @@ pub struct TiltCandidates<'a> {
 /// a prior.
 ///
 /// Pass the band whenever one can be read. Without it the score is the mean over
-/// a volume in which, on real data, mean |∇|² ranks noise planes above the
+/// a volume in which, on real data, mean |∇|² ranked noise planes above the
 /// sample (measured 1.7× — see [`SampleBand`]), so the whole-volume score answers
 /// for the noise, and `z_peak` sits on the same noise hump at every candidate. The band is mapped into each candidate's own volume through the
 /// detector rows, so the moving in-focus layer stays inside it.

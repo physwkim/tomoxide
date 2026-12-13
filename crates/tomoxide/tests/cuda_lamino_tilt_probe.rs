@@ -14,6 +14,7 @@
 #![cfg(feature = "cuda")]
 
 use ndarray::{Array2, Axis};
+use tomoxide::recon::center::slice_focus;
 use tomoxide::{
     cuda, recon, sim, Algorithm, Angles, Beam, Center, CpuBackend, CudaBackend, Detector, Geometry,
     Layout, ReconParams, Volume,
@@ -218,18 +219,8 @@ fn cuda_lamino_tilt_probe_finds_the_same_peak_as_full_recons() {
     let z = 24usize; // mid-volume
     let tilts: Vec<f32> = (0..7).map(|k| k as f32 * 5.0).collect();
 
-    // Mean |∇|² — the focus metric an autofocus sweep scores with.
-    let focus = |img: &Array2<f32>| -> f64 {
-        let mut acc = 0.0f64;
-        for y in 1..n - 1 {
-            for x in 1..n - 1 {
-                let gx = (img[[y, x + 1]] - img[[y, x - 1]]) as f64;
-                let gy = (img[[y + 1, x]] - img[[y - 1, x]]) as f64;
-                acc += gx * gx + gy * gy;
-            }
-        }
-        acc / ((n - 2) * (n - 2)) as f64
-    };
+    // The focus metric an autofocus sweep scores with.
+    let focus = |img: &Array2<f32>| -> f64 { slice_focus(&img.view()) };
 
     let probe = cuda::lamino_tilt_probe(
         &sino,
