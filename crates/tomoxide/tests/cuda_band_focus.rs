@@ -277,6 +277,79 @@ fn band_focus_gradient_matches_finite_differences() {
     }
 }
 
+/// At angles not evenly spaced every frame, and its shift derivatives with
+/// it, is weighed by its share of the turn as the reconstruction weighs it:
+/// the band is still the linerec reconstruction's, chunked or not, and the
+/// gradient still the score's derivative. Frames 0 and 20 weigh 1.15 and 0.85.
+#[test]
+fn band_focus_weighs_uneven_angles_as_the_reconstruction_does() {
+    let Some(cudab) = cuda_or_skip() else { return };
+    let (proj, even, depth) = frames(&cudab);
+    let step = 2.0 * std::f32::consts::PI / NPROJ as f32;
+    let theta: Vec<f32> = even
+        .iter()
+        .enumerate()
+        .map(|(k, &a)| if k % 3 == 1 { a + 0.3 * step } else { a })
+        .collect();
+    let (dy, dx) = shifts(&theta);
+    let center = N as f32 / 2.0 + 3.8;
+    let z = (depth / 4, 3 * depth / 4);
+    let geom = Geometry {
+        angles: Angles(theta.clone()),
+        ..geometry(center, ROWS)
+    };
+    let w = geom.angle_weights().unwrap();
+    assert!((w[0] - 1.15).abs() < 1e-3 && (w[20] - 0.85).abs() < 1e-3);
+
+    let mut moved = Tomo::new(proj.mapv(|p| (-p).exp()), Layout::Projection);
+    move_frames(&mut moved, &dy, &dx, 0.0).unwrap();
+    prep::minus_log(&mut moved, &CpuBackend::new()).unwrap();
+    let params = ReconParams {
+        lamino_rh: Some(depth),
+        filter_name: FILTER,
+        ..Default::default()
+    };
+    let sino = moved.to_layout(Layout::Sinogram);
+    let rec = recon::recon(&sino, &geom, Algorithm::Linerec, &params, &cudab).unwrap();
+    let new = || cuda::LaminoBandFocus::new(proj.view(), &theta, FILTER, Some(TILT), z, DEVICE);
+    let mut one = new().unwrap();
+    let band = one.band(&dy, &dx, center).unwrap();
+    let peak = rec.array.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let d = (&band - &rec.array.slice(s![z.0..=z.1, .., ..]))
+        .iter()
+        .fold(0.0f32, |m, v| m.max(v.abs()))
+        / peak;
+    assert!(
+        d < 1e-5,
+        "the band differs from the reconstruction's by {d:e} of peak"
+    );
+
+    std::env::set_var("TOMOXIDE_CUDA_MAX_FREE_BYTES", "1200000");
+    let many = new();
+    std::env::remove_var("TOMOXIDE_CUDA_MAX_FREE_BYTES");
+    let g1 = one.gradient(&dy, &dx, center).unwrap();
+    let gm = many.unwrap().gradient(&dy, &dx, center).unwrap();
+    let d = max_rel(&gm.profile, &g1.profile);
+    assert!(d < 1e-4, "chunked profile differs by {d:e} of peak");
+    let d = max_rel(gm.shift.as_slice().unwrap(), g1.shift.as_slice().unwrap());
+    assert!(d < 1e-4, "chunked shift gradient differs by {d:e} of peak");
+
+    let mut score = |dx: &[f32]| mean(&one.profile(&dy, dx, center).unwrap());
+    let h = 0.05f32;
+    let peak = g1.shift.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    for t in [0, 20] {
+        let (mut lo, mut hi) = (dx.clone(), dx.clone());
+        lo[t] -= h;
+        hi[t] += h;
+        let fd = (score(&hi) - score(&lo)) / (hi[t] - lo[t]) as f64;
+        let a = g1.shift[[t, 0]];
+        assert!(
+            (a - fd).abs() <= 0.02 * a.abs() + 1e-3 * peak,
+            "frame {t} dx: analytic {a:e} vs difference {fd:e}"
+        );
+    }
+}
+
 #[test]
 fn band_focus_refuses_bad_shapes() {
     let Some(cudab) = cuda_or_skip() else { return };

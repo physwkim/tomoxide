@@ -145,6 +145,10 @@ fn analytic(
     let kernel = filt.make_filter(params.filter_name, sino.n_cols())?;
     let mut filtered = sino.clone();
     filt.apply(&mut filtered, &kernel, geom)?;
+    // The filter is linear per projection: weighing after it weighs the sum.
+    if let Some(w) = geom.angle_weights() {
+        filtered.weigh_angles(&w);
+    }
 
     // fourierrec grids the filtered projections onto the Fourier plane with
     // tomocupy's Gaussian USFFT kernel. A backend with a monolithic Fourier

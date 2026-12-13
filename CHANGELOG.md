@@ -8,6 +8,13 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- **Breaking: analytic reconstructions weigh each projection by its share
+  of the turn (`Geometry::angle_weights`).** Every projection weighed alike,
+  so angles not evenly spaced over-counted where frames bunch; a scan whose
+  stage outran its nominal angles read 0.33° of stretch that was not there.
+  Evenly spaced angles, and a wedge's missing gap, leave every value as it
+  was. `lprec`, which reads its own angle grid, refuses angles not evenly
+  spaced over [0, π), now on the CUDA streaming path too.
 - **Breaking: `prep::alignment::move_frames`, `PreppedStack::moved` and
   `cuda::LaminoBandFocus` shift a frame without blurring it.** The fraction
   of a pixel in a shift is a phase ramp on the frame's spectrum

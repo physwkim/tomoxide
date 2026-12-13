@@ -30,7 +30,7 @@ public:
   bool valid() const { return valid_; }
   // 0 once queued; -2 if cuFFT refused a transform (as fft.cu's exec_batched),
   // else cudaGetLastError().
-  int filter(size_t g, size_t w, size_t stream);
+  int filter(size_t g, size_t w, size_t wang, size_t stream);
   void free();
 };
 

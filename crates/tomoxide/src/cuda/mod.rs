@@ -742,6 +742,29 @@ mod cuda_impl {
         )
     }
 
+    /// [`angle_weights`](crate::geometry::angle_weights) of a whole scan's
+    /// angles on the current device, for `tomoxide_filter_apply`'s `wang`;
+    /// nothing for evenly spaced angles.
+    struct DevAngleWeights(Option<DevBuf>);
+
+    impl DevAngleWeights {
+        fn upload(theta: &[f32], beam: Beam) -> Result<Self> {
+            crate::geometry::angle_weights(theta, beam)
+                .map(|w| DevBuf::from_host_f32(&w))
+                .transpose()
+                .map(Self)
+        }
+
+        /// The weights from projection `p0` on; null for even angles.
+        fn from(&self, p0: usize) -> *const f32 {
+            match &self.0 {
+                // SAFETY: p0 < the scan's projection count, the buffer's length.
+                Some(b) => unsafe { (b.ptr as *const f32).add(p0) },
+                None => std::ptr::null(),
+            }
+        }
+    }
+
     /// Device copy of the [`DarkFlat`] operands.
     struct DevDarkFlat {
         dark: DevBuf,
@@ -2926,6 +2949,7 @@ mod cuda_impl {
         let w_dev = DevBuf::from_host_f32(w)?;
         let theta_dev = DevBuf::from_host_f32(theta)?;
         let gpad = DevBuf::zeroed(nz * nproj * pad * fsz)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Parallel)?;
         ck(
             unsafe {
                 ffi::tomoxide_pad(
@@ -2947,7 +2971,7 @@ mod cuda_impl {
             "cfunc_filter",
         )?;
         ck(
-            unsafe { ffi::tomoxide_filter_apply(fh.ptr, gpad.ptr, w_dev.ptr, null) },
+            unsafe { ffi::tomoxide_filter_apply(fh.ptr, gpad.ptr, w_dev.ptr, wang.from(0), null) },
             "filter_apply",
         )?;
         drop(fh);
@@ -3032,6 +3056,7 @@ mod cuda_impl {
         let w_dev = DevBuf::from_host_f32(w)?;
         let theta_dev = DevBuf::from_host_f32(theta)?;
         let gpad = DevBuf::zeroed(nz * nproj * pad * fsz)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Laminography { phi })?;
         ck(
             unsafe {
                 ffi::tomoxide_pad(
@@ -3053,7 +3078,7 @@ mod cuda_impl {
             "cfunc_filter",
         )?;
         ck(
-            unsafe { ffi::tomoxide_filter_apply(fh.ptr, gpad.ptr, w_dev.ptr, null) },
+            unsafe { ffi::tomoxide_filter_apply(fh.ptr, gpad.ptr, w_dev.ptr, wang.from(0), null) },
             "filter_apply",
         )?;
         drop(fh);
@@ -3153,6 +3178,7 @@ mod cuda_impl {
         raw: ArrayView3<'_, f32>,
         w: &[f32],
         theta: &[f32],
+        beam: Beam,
         sweep: TrySweep<'_>,
         n: usize,
         pad: usize,
@@ -3165,7 +3191,15 @@ mod cuda_impl {
         let ncand = sweep.len();
         let (nz, nproj, ncols) = raw.dim();
         let free = device_free_bytes();
-        let (host_gf, angle_chunks) = lamino_filter_to_host(raw, w, pad, pad_side, free, cancel)?;
+        let (host_gf, angle_chunks) = lamino_filter_to_host(
+            raw,
+            &DevAngleWeights::upload(theta, beam)?,
+            w,
+            pad,
+            pad_side,
+            free,
+            cancel,
+        )?;
         let ncproj_max = angle_chunks.iter().map(|&(_, l)| l).max().unwrap_or(0);
 
         let theta_dev = DevBuf::from_host_f32(theta)?;
@@ -3314,6 +3348,7 @@ mod cuda_impl {
             raw,
             &w,
             theta,
+            geom.beam,
             TrySweep::Center { sh: &sh, phi, rh },
             n,
             pad,
@@ -3578,6 +3613,8 @@ mod cuda_impl {
                         ffi::tomoxide_lam_ramp_mul(
                             buf.ptr,
                             filt_dev.ptr as *const f32,
+                            std::ptr::null(),
+                            1,
                             nlines,
                             ne as i32,
                             0.0,
@@ -3644,6 +3681,7 @@ mod cuda_impl {
         /// Each frame's `exp(−p)` as one period, `[nproj, h, w]`.
         held: Held,
         theta: DevBuf,
+        wang: DevAngleWeights,
         mask: DevBuf,
         /// This evaluation's `dy` then `dx`.
         shift: DevBuf,
@@ -3924,6 +3962,10 @@ mod cuda_impl {
                 period: (h, w),
                 held,
                 theta: theta_dev,
+                wang: DevAngleWeights::upload(
+                    theta,
+                    tilt_deg.map_or(Beam::Parallel, Beam::laminography),
+                )?,
                 mask: mask_dev,
                 shift,
                 w: w_dev,
@@ -3992,9 +4034,9 @@ mod cuda_impl {
             for &(a0, len) in &self.chunks {
                 let (fh, ..) = self.handles(len);
                 self.move_chunk(a0, len, true)?;
-                self.filter_frames(self.dmx.ptr, self.w.ptr, len, fh)?;
-                self.filter_frames(self.dmy.ptr, self.w.ptr, len, fh)?;
-                self.filter_frames(self.m.ptr, self.wc.ptr, len, fh)?;
+                self.filter_frames(self.dmx.ptr, self.w.ptr, a0, len, fh)?;
+                self.filter_frames(self.dmy.ptr, self.w.ptr, a0, len, fh)?;
+                self.filter_frames(self.m.ptr, self.wc.ptr, a0, len, fh)?;
                 unsafe {
                     ck(
                         ffi::tomoxide_bf_framedot3(
@@ -4090,7 +4132,7 @@ mod cuda_impl {
             for &(a0, len) in &self.chunks {
                 let (fh, bh, _) = self.handles(len);
                 self.move_chunk(a0, len, false)?;
-                self.filter_frames(self.m.ptr, self.w.ptr, len, fh)?;
+                self.filter_frames(self.m.ptr, self.w.ptr, a0, len, fh)?;
                 unsafe {
                     ck(
                         ffi::tomoxide_linerec_backproject(
@@ -4194,12 +4236,13 @@ mod cuda_impl {
             )
         }
 
-        /// `buf` (`[rows, len, n]`) filtered in place with `w` as the
-        /// reconstruction filters its frames.
+        /// `buf` (`[rows, len, n]`, the frames from `a0`) filtered in place
+        /// with `w` as the reconstruction filters its frames.
         fn filter_frames(
             &self,
             buf: *mut c_void,
             w: *const c_void,
+            a0: usize,
             len: usize,
             fh: &Handle,
         ) -> Result<()> {
@@ -4212,7 +4255,7 @@ mod cuda_impl {
                     "pad",
                 )?;
                 ck(
-                    ffi::tomoxide_filter_apply(fh.ptr, self.gpad.ptr, w, null),
+                    ffi::tomoxide_filter_apply(fh.ptr, self.gpad.ptr, w, self.wang.from(a0), null),
                     "filter_apply",
                 )?;
                 ck(
@@ -4343,6 +4386,7 @@ mod cuda_impl {
             raw,
             &w,
             theta,
+            Beam::laminography(tilts_deg[0]),
             TrySweep::Tilt { phi: &phi, rh: &rh },
             n,
             pad,
@@ -4457,7 +4501,15 @@ mod cuda_impl {
         // ---- Out-of-core path: filter once to host, back-project the full rh ----
         let view = ArrayView3::from_shape((nz, nproj, ncols), raw)
             .map_err(|e| Error::InvalidParam(format!("cuda lamino sinogram shape: {e}")))?;
-        let (host_gf, angle_chunks) = lamino_filter_to_host(view, w, pad, pad_side, free, None)?;
+        let (host_gf, angle_chunks) = lamino_filter_to_host(
+            view,
+            &DevAngleWeights::upload(theta, Beam::Laminography { phi })?,
+            w,
+            pad,
+            pad_side,
+            free,
+            None,
+        )?;
         lamino_backproject_shard(
             &host_gf,
             &angle_chunks,
@@ -4499,9 +4551,11 @@ mod cuda_impl {
     /// rows, so `cancel` is honoured per tile, not after the whole stack.
     /// Runs on the **current** device; the host result is device-independent, so
     /// a multi-GPU driver filters once here and shares it read-only across the
-    /// per-device back-projection shards.
+    /// per-device back-projection shards. `wang` holds the scan's angle weights
+    /// on that device.
     fn lamino_filter_to_host(
         raw: ArrayView3<'_, f32>,
+        wang: &DevAngleWeights,
         w: &[f32],
         pad: usize,
         pad_side: usize,
@@ -4511,6 +4565,12 @@ mod cuda_impl {
         let fsz = std::mem::size_of::<f32>();
         let null = std::ptr::null_mut::<c_void>();
         let (nz, nproj, ncols) = raw.dim();
+        if wang.0.as_ref().is_some_and(|b| b.bytes != nproj * fsz) {
+            return Err(Error::ShapeMismatch {
+                expected: format!("{nproj} angle weights"),
+                found: (wang.0.as_ref().map_or(0, |b| b.bytes) / fsz).to_string(),
+            });
+        }
         let nfreq2 = (pad / 2 + 1) * 2; // floats per z row of `w`
                                         // Angle chunks: fixed count, even split ≤ ncproj so each stays under the
                                         // index/memory bound.
@@ -4559,7 +4619,9 @@ mod cuda_impl {
                     "cfunc_filter",
                 )?;
                 ck(
-                    unsafe { ffi::tomoxide_filter_apply(fh.ptr, gpad.ptr, w_dev.ptr, null) },
+                    unsafe {
+                        ffi::tomoxide_filter_apply(fh.ptr, gpad.ptr, w_dev.ptr, wang.from(a0), null)
+                    },
                     "filter_apply",
                 )?;
                 drop(fh);
@@ -4593,7 +4655,15 @@ mod cuda_impl {
             let w = vec![0.0f32; nz * (pad / 2 + 1) * 2];
             let token = CancelToken::new();
             token.cancel();
-            let r = lamino_filter_to_host(raw.view(), &w, pad, 12, 1 << 30, Some(&token));
+            let r = lamino_filter_to_host(
+                raw.view(),
+                &DevAngleWeights(None),
+                &w,
+                pad,
+                12,
+                1 << 30,
+                Some(&token),
+            );
             assert!(matches!(r, Err(Error::Cancelled)));
         }
     }
@@ -4703,6 +4773,7 @@ mod cuda_impl {
         let sino_dev = DevBuf::from_host_f16(raw)?;
         let w_dev = DevBuf::from_host_f16(w)?;
         let theta_dev = DevBuf::from_host_f32(theta)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Parallel)?;
         let gpad = DevBuf::zeroed(nz * nproj * pad * hsz)?;
         ck(
             unsafe {
@@ -4725,7 +4796,9 @@ mod cuda_impl {
             "cfunc_filter (f16)",
         )?;
         ck(
-            unsafe { ffi::tomoxide_filter_fp16_apply(fh.ptr, gpad.ptr, w_dev.ptr, null) },
+            unsafe {
+                ffi::tomoxide_filter_fp16_apply(fh.ptr, gpad.ptr, w_dev.ptr, wang.from(0), null)
+            },
             "filter_fp16_apply",
         )?;
         drop(fh);
@@ -4789,6 +4862,7 @@ mod cuda_impl {
         f: DevBuf,
         w: DevBuf,
         theta: DevBuf,
+        wang: DevAngleWeights,
         // Device-resident raw path (`reconstruct_chunk_raw`): the raw projection
         // chunk lands here as f32 `[nproj, nz, ncols]`, is dark/flat-corrected and
         // minus-logged in place, then transposed into `sino`. Always f32 (the
@@ -5085,6 +5159,7 @@ mod cuda_impl {
                 f,
                 w,
                 theta: theta_dev,
+                wang: DevAngleWeights::upload(theta, Beam::Parallel)?,
                 proj,
                 dark2d,
                 denom,
@@ -6038,7 +6113,13 @@ mod cuda_impl {
                 )?;
                 ck(
                     unsafe {
-                        ffi::tomoxide_filter_fp16_apply(self.filt, self.gpad.ptr, self.w.ptr, null)
+                        ffi::tomoxide_filter_fp16_apply(
+                            self.filt,
+                            self.gpad.ptr,
+                            self.w.ptr,
+                            self.wang.from(0),
+                            null,
+                        )
                     },
                     "filter_fp16_apply",
                 )?;
@@ -6143,7 +6224,13 @@ mod cuda_impl {
                 )?;
                 ck(
                     unsafe {
-                        ffi::tomoxide_filter_apply(self.filt, self.gpad.ptr, self.w.ptr, null)
+                        ffi::tomoxide_filter_apply(
+                            self.filt,
+                            self.gpad.ptr,
+                            self.w.ptr,
+                            self.wang.from(0),
+                            null,
+                        )
                     },
                     "filter_apply",
                 )?;
@@ -6196,7 +6283,13 @@ mod cuda_impl {
                 )?;
                 ck(
                     unsafe {
-                        ffi::tomoxide_filter_apply(self.filt, self.gpad.ptr, self.w.ptr, null)
+                        ffi::tomoxide_filter_apply(
+                            self.filt,
+                            self.gpad.ptr,
+                            self.w.ptr,
+                            self.wang.from(0),
+                            null,
+                        )
                     },
                     "filter_apply",
                 )?;
@@ -6249,7 +6342,13 @@ mod cuda_impl {
                 )?;
                 ck(
                     unsafe {
-                        ffi::tomoxide_filter_apply(self.filt, self.gpad.ptr, self.w.ptr, null)
+                        ffi::tomoxide_filter_apply(
+                            self.filt,
+                            self.gpad.ptr,
+                            self.w.ptr,
+                            self.wang.from(0),
+                            null,
+                        )
                     },
                     "filter_apply",
                 )?;
@@ -6344,6 +6443,7 @@ mod cuda_impl {
         }
         // theta is read-only and shared by both streams — upload once.
         let theta_dev = DevBuf::from_host_f32(theta)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Parallel)?;
 
         let mut slots: Vec<FbpSlot> = Vec::with_capacity(2);
         for _ in 0..2 {
@@ -6431,7 +6531,15 @@ mod cuda_impl {
                 )?)
                 .ptr;
             ck(
-                unsafe { ffi::tomoxide_filter_apply(filt, slots[s].gpad.ptr, slots[s].w.ptr, st) },
+                unsafe {
+                    ffi::tomoxide_filter_apply(
+                        filt,
+                        slots[s].gpad.ptr,
+                        slots[s].w.ptr,
+                        wang.from(0),
+                        st,
+                    )
+                },
                 "filter_apply",
             )?;
             ck(
@@ -6603,6 +6711,7 @@ mod cuda_impl {
             return Ok(Vec::new());
         }
         let theta_dev = DevBuf::from_host_f32(theta)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Parallel)?;
 
         let mut slots: Vec<FbpSlotF16> = Vec::with_capacity(2);
         for _ in 0..2 {
@@ -6694,7 +6803,13 @@ mod cuda_impl {
                 .ptr;
             ck(
                 unsafe {
-                    ffi::tomoxide_filter_fp16_apply(filt, slots[s].gpad.ptr, slots[s].w.ptr, st)
+                    ffi::tomoxide_filter_fp16_apply(
+                        filt,
+                        slots[s].gpad.ptr,
+                        slots[s].w.ptr,
+                        wang.from(0),
+                        st,
+                    )
                 },
                 "filter_fp16_apply",
             )?;
@@ -6851,6 +6966,7 @@ mod cuda_impl {
         let sino_dev = DevBuf::from_host_f32(raw)?;
         let w_dev = DevBuf::from_host_f32(w)?;
         let theta_dev = DevBuf::from_host_f32(theta)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Parallel)?;
         let gpad = DevBuf::zeroed(nz * nproj * pad * fsz)?;
         ck(
             unsafe {
@@ -6873,7 +6989,7 @@ mod cuda_impl {
             "cfunc_filter",
         )?;
         ck(
-            unsafe { ffi::tomoxide_filter_apply(fh.ptr, gpad.ptr, w_dev.ptr, null) },
+            unsafe { ffi::tomoxide_filter_apply(fh.ptr, gpad.ptr, w_dev.ptr, wang.from(0), null) },
             "filter_apply",
         )?;
         drop(fh);
@@ -7010,6 +7126,7 @@ mod cuda_impl {
         // FBP filter weights (ramp × apodisation window), uploaded once and
         // reused across every theta-chunk's stage-1 ramp multiply.
         let filt_dev = DevBuf::from_host_f32(&filt)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Laminography { phi })?;
 
         // Per-chunk device footprint bounds the chunk count to ≤30% of free VRAM.
         // The conveyor double-buffers each stage's streamed input and output slab
@@ -7090,6 +7207,8 @@ mod cuda_impl {
                             ffi::tomoxide_lam_ramp_mul(
                                 rbuf.ptr,
                                 filt_dev.ptr as *const f32,
+                                wang.from(t0),
+                                deth as i32,
                                 nlines,
                                 ne as i32,
                                 shift,
@@ -7744,6 +7863,7 @@ mod cuda_impl {
         // FBP filter weights (ramp × apodisation window), uploaded once and
         // reused across every theta-chunk's stage-1 ramp multiply.
         let filt_dev = DevBuf::from_host_f32(&filt)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Laminography { phi })?;
 
         // Resident spectra (complex, interleaved f32 pairs). p00 is streamed to a
         // pinned host buffer in stage 3. No memset: stage 1 fully overwrites p22 and
@@ -7842,6 +7962,8 @@ mod cuda_impl {
                         ffi::tomoxide_lam_ramp_mul(
                             rbuf.ptr,
                             filt_dev.ptr as *const f32,
+                            wang.from(t0),
+                            deth as i32,
                             nlines,
                             ne as i32,
                             shift,
@@ -8247,6 +8369,7 @@ mod cuda_impl {
         let sino_dev = DevBuf::from_host_f16(raw)?;
         let w_dev = DevBuf::from_host_f16(w)?;
         let theta_dev = DevBuf::from_host_f32(theta)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Parallel)?;
         let gpad = DevBuf::zeroed(nz * nproj * pad * hsz)?;
         ck(
             unsafe {
@@ -8269,7 +8392,9 @@ mod cuda_impl {
             "cfunc_filter (f16)",
         )?;
         ck(
-            unsafe { ffi::tomoxide_filter_fp16_apply(fh.ptr, gpad.ptr, w_dev.ptr, null) },
+            unsafe {
+                ffi::tomoxide_filter_fp16_apply(fh.ptr, gpad.ptr, w_dev.ptr, wang.from(0), null)
+            },
             "filter_fp16_apply",
         )?;
         drop(fh);
@@ -8465,8 +8590,15 @@ mod cuda_impl {
             unsafe { ffi::tomoxide_cuda_set_device(*devices.first().unwrap_or(&0)) },
             "set_device",
         )?;
-        let (host_gf, angle_chunks) =
-            lamino_filter_to_host(raw, &w, pad, pad_side, device_free_bytes(), cancel)?;
+        let (host_gf, angle_chunks) = lamino_filter_to_host(
+            raw,
+            &DevAngleWeights::upload(theta, geom.beam)?,
+            &w,
+            pad,
+            pad_side,
+            device_free_bytes(),
+            cancel,
+        )?;
         let host_gf: &[Vec<f32>] = &host_gf;
         let angle_chunks: &[(usize, usize)] = &angle_chunks;
 
@@ -8666,6 +8798,7 @@ mod cuda_impl {
                 )?;
                 let (host_gf, angle_chunks) = lamino_filter_to_host(
                     s.array.view(),
+                    &DevAngleWeights::upload(&geom.angles.0, geom.beam)?,
                     &w,
                     pad,
                     pad_side,
@@ -8927,6 +9060,7 @@ mod cuda_impl {
             // Build + upload the lprec grids once for the whole stream (the chunk
             // loop reuses them); other methods carry no grids.
             let lprec = if is_lprec {
+                crate::recon::lprec::require_even_half_turn(&geom.angles.0)?;
                 Some(LpRecDev::new(n, geom.angles.0.len())?)
             } else {
                 None
@@ -9023,10 +9157,13 @@ mod cuda_impl {
                 )?;
                 unsafe {
                     ck(
+                        // Unweighted: `recon::recon` weighs the filtered angles
+                        // itself, and this filter is the CPU one's twin.
                         ffi::tomoxide_filter_apply(
                             handle.ptr,
                             g_dev.ptr,
                             w_dev.ptr,
+                            std::ptr::null(),
                             std::ptr::null_mut(),
                         ),
                         "filter_apply",
@@ -9948,15 +10085,7 @@ mod cuda_impl {
                     found: angles.len().to_string(),
                 });
             }
-            // Equally-spaced [0, π) guard (matches the CPU lprec precondition the
-            // log-polar span tiling assumes).
-            let dth = (angles[1] - angles[0]).abs();
-            let nproj_test = (std::f32::consts::PI / dth).round() as usize;
-            if nproj_test != nproj {
-                return Err(Error::InvalidParam(
-                    "cuda lprec requires equally spaced angles spanning [0, π)".into(),
-                ));
-            }
+            crate::recon::lprec::require_even_half_turn(angles)?;
             let raw = s
                 .array
                 .as_slice()

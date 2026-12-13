@@ -109,8 +109,8 @@ void* tomoxide_filter_fp16_new(size_t nproj, size_t nz, size_t n) {
   if (!h->valid()) { delete h; return nullptr; }  // OOM -> clean null (see cfunc_filter.cu)
   return h;
 }
-int tomoxide_filter_fp16_apply(void* h, void* g, const void* w, void* stream) {
-  return static_cast<fp16::cfunc_filter*>(h)->filter(as_size(g), as_size(w), as_size(stream));
+int tomoxide_filter_fp16_apply(void* h, void* g, const void* w, const float* wang, void* stream) {
+  return static_cast<fp16::cfunc_filter*>(h)->filter(as_size(g), as_size(w), as_size(wang), as_size(stream));
 }
 void tomoxide_filter_fp16_free(void* h) { delete static_cast<fp16::cfunc_filter*>(h); }
 

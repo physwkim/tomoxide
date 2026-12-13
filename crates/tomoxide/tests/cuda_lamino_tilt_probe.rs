@@ -111,6 +111,44 @@ fn cuda_lamino_tilt_probe_matches_linerec_recon() {
     }
 }
 
+/// Angles not evenly spaced weigh the probe as they weigh the reconstruction
+/// (`Geometry::angle_weights`): the two stay equal.
+#[test]
+fn cuda_lamino_tilt_probe_matches_linerec_recon_at_uneven_angles() {
+    let cuda = match CudaBackend::new() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("skipping CUDA test: {e}");
+            return;
+        }
+    };
+    let cpu = CpuBackend::new();
+    let (n, nproj, nz) = (64usize, 90usize, 32usize);
+    let (sino, even) = lamino_sino(n, nproj, nz, &cpu);
+    let step = std::f32::consts::PI / nproj as f32;
+    let angles = Angles(
+        even.0
+            .iter()
+            .enumerate()
+            .map(|(k, &a)| if k % 3 == 1 { a + 0.3 * step } else { a })
+            .collect(),
+    );
+    let geom = geom_lamino(&angles, n, nz, 20.0);
+    assert!(geom.angle_weights().is_some());
+    let params = ReconParams {
+        lamino_rh: Some(48),
+        ..Default::default()
+    };
+    let z = 17usize;
+    let probe = cuda::lamino_tilt_probe(&sino, &geom, &params, &[20.0], z as i32, None).unwrap();
+    let vol = recon::recon(&sino, &geom, Algorithm::Linerec, &params, &cuda).unwrap();
+    assert_eq!(
+        vol.array.index_axis(Axis(0), z).to_owned(),
+        probe.index_axis(Axis(0), 0).to_owned(),
+        "probe ≠ Linerec recon slice {z} at uneven angles"
+    );
+}
+
 /// One launch, N tilts: every row of the probe is the tilt it was asked for, not
 /// a copy of the first. `phi` is per-output-slot inside the kernel, so a wiring
 /// that passed a scalar (or bound the array wrong) would still return the right
