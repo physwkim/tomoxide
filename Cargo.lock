@@ -1325,14 +1325,14 @@ dependencies = [
 
 [[package]]
 name = "orthoscopic"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "052b47acd4d22d327757e1f34fb5a45346e72b19789db07ebc0e1b290f18718a"
+checksum = "80a25f02a105033fed418d8ae115f30bd183b74f304a8a22b108c29cf7a531a5"
 dependencies = [
  "image",
  "ndarray",
  "png",
- "rust-hdf5 0.7.10",
+ "rust-hdf5",
  "rustfft",
  "serde_json",
  "thiserror",
@@ -1633,18 +1633,6 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
-
-[[package]]
-name = "rust-hdf5"
-version = "0.7.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72ca208e3bf435faade48b855dba47beadc62441a8775e6a7c8f49934e8c7475"
-dependencies = [
- "fearless_simd",
- "fearless_simd_macros",
- "flate2",
- "zlib-rs",
-]
 
 [[package]]
 name = "rust-hdf5"
@@ -2012,7 +2000,7 @@ dependencies = [
  "orthoscopic",
  "pollster",
  "rayon",
- "rust-hdf5 0.8.4",
+ "rust-hdf5",
  "rustfft",
  "savgol-rs",
  "serde",
@@ -2042,7 +2030,7 @@ dependencies = [
 name = "tomoxide-dxchange"
 version = "0.15.0"
 dependencies = [
- "rust-hdf5 0.8.4",
+ "rust-hdf5",
 ]
 
 [[package]]

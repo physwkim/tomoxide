@@ -35,8 +35,8 @@ All notable changes to this project are documented here. The format is based on
   converts them where it calls rust-hdf5, so tomoxide's API keeps `usize`.
   An 800³ fourierrec streaming recon of a 1200-projection uint16 DXchange
   file writes bit-identical data on the CPU backend and takes the same
-  1.5 s on one GPU. orthoscopic 0.1.0, behind `distortion`, still brings
-  0.7.10 into the build.
+  1.5 s on one GPU. `distortion` takes orthoscopic 0.2, which reads HDF5
+  through 0.8 too, so the build holds one rust-hdf5.
 
 ## [0.15.0] - 2026-11-28
 
