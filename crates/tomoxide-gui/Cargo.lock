@@ -3087,7 +3087,7 @@ dependencies = [
  "image",
  "ndarray",
  "png",
- "rust-hdf5 0.8.4",
+ "rust-hdf5 0.8.5",
  "rustfft",
  "serde_json",
  "thiserror 2.0.18",
@@ -3712,9 +3712,9 @@ dependencies = [
 
 [[package]]
 name = "rust-hdf5"
-version = "0.8.4"
+version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d99fbda3a08597b27aa91e5e78d6f71a7eb406263bcee3f9b5521b2a39f9f20f"
+checksum = "ff274992b6904ce37ecaee6093937806fab8c6b686f833ff8a47953e5bb91595"
 dependencies = [
  "fearless_simd 1.2.0",
  "fearless_simd_macros",
@@ -4578,7 +4578,7 @@ dependencies = [
  "num-traits",
  "orthoscopic",
  "rayon",
- "rust-hdf5 0.8.4",
+ "rust-hdf5 0.8.5",
  "rustfft",
  "savgol-rs",
  "serde",
