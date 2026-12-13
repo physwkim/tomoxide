@@ -1,5 +1,5 @@
 //! Other beamlines' scans, read where they lie: the layouts
-//! [`tomoxide_dxchange`] finds, served as a [`DatasetReader`].
+//! [`layouts`](super::layouts) finds, served as a [`DatasetReader`].
 
 use std::fs::File;
 use std::io::BufReader;
@@ -9,14 +9,14 @@ use ndarray::Array3;
 use rayon::prelude::*;
 use rust_hdf5::{H5Dataset, H5File};
 use tiff::decoder::{Decoder, DecodingResult};
-use tomoxide_dxchange as dx;
 
+use super::layouts as dx;
 use super::{before_after, dims, read_f32_slice_into, DatasetReader};
 use crate::data::{Dataset, Frames, Layout, Tomo};
 use crate::error::{Error, Result};
 use crate::io::ChunkAux;
 
-pub use tomoxide_dxchange::{Given, FORMATS};
+pub use super::layouts::{Given, FORMATS};
 
 /// How a scan that is not a DXchange file is laid out.
 #[derive(Clone, Debug, PartialEq)]

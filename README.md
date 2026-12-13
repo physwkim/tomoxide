@@ -57,7 +57,6 @@ Every option, the config file and the formats are in
 ```
 crates/
   tomoxide           library: backends, reconstruction, preprocessing, I/O, pipelines
-  tomoxide-dxchange  the file layouts of other beamlines' scans (dxchange's readers)
   tomoxide-cli       the `tomoxide` command
   tomoxide-gui       desktop app; outside the workspace, not published
 ```

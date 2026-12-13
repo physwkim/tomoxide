@@ -4585,14 +4585,6 @@ dependencies = [
  "thiserror 2.0.18",
  "tiff",
  "toml",
- "tomoxide-dxchange",
-]
-
-[[package]]
-name = "tomoxide-dxchange"
-version = "0.15.0"
-dependencies = [
- "rust-hdf5 0.8.4",
 ]
 
 [[package]]
