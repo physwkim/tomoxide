@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **`io::beamline` reads other beamlines' scans where they lie, as a
+  `DatasetReader`; `io::layouts` finds their frames and reads none.** Each
+  format is one of dxchange's `exchange.py` readers (`io::beamline::FORMATS`);
+  angles are degrees, and a format whose files state none needs them given.
+
 ### Changed
 
 - **Breaking: `slice_focus`, and with it every centre sweep, tilt scan and

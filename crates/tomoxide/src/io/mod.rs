@@ -18,6 +18,7 @@ use rust_hdf5::{ByteOrder, DatatypeMessage, H5Dataset, H5File, Hdf5Error, VarLen
 use tiff::encoder::{colortype::Gray32Float, TiffEncoder};
 
 pub mod beamline;
+pub mod layouts;
 
 /// DXchange HDF5 dataset paths (tomocupy `dataio/reader.py`).
 pub mod dxchange {
