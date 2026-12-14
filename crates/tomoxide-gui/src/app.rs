@@ -514,14 +514,14 @@ impl eframe::App for App {
         egui::Panel::left("mode_rail")
             .resizable(false)
             .default_size(84.0)
-            .show_inside(ui, |ui| self.mode_rail(ui));
-        egui::Panel::bottom("status_bar").show_inside(ui, |ui| self.status_bar(ui));
+            .show(ui, |ui| self.mode_rail(ui));
+        egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui));
         if self.log_open {
             egui::Panel::bottom("session_log")
                 .resizable(true)
                 .default_size(120.0)
-                .show_inside(ui, |ui| self.log_pane(ui));
+                .show(ui, |ui| self.log_pane(ui));
         }
-        egui::CentralPanel::default().show_inside(ui, |ui| self.central(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.central(ui));
     }
 }

@@ -19,18 +19,12 @@ pub mod xanes;
 /// bottom of the current region and the image filling the space above.
 ///
 /// Layout stability rule: the image must consume *exactly* the available height
-/// so that `content == available`. `ImageView::show` fills `available` on its
-/// own, but it also appends its x, y position-info bar below the image — so the
-/// caller must empty that bar (`*view.position_info_mut() = PositionInfo::new(
-/// vec![])`) at construction, otherwise content is `available + bar` and, in a
-/// content-sized `egui` panel (which stores its content rect as next frame's
-/// size), that surplus makes the panel grow or collapse frame over frame.
-///
-/// The value readout is reserved at the bottom (bottom-up layout) rather than
-/// appended after the image, so it does not add to the image's height either —
-/// the image fills `available - readout`, and total content is exactly
-/// `available`. `value_readout` reports col, row, value, covering what the
-/// emptied x, y bar used to show.
+/// so that `content == available`; in a content-sized `egui` panel (which
+/// stores its content rect as next frame's size) any surplus makes the panel
+/// grow or collapse frame over frame. `ImageView::show` fills `available` on
+/// its own, so the value readout is reserved at the bottom (bottom-up layout)
+/// rather than appended after the image — the image fills
+/// `available - readout`, and total content is exactly `available`.
 pub(crate) fn show_image_view_with_value(ui: &mut rsplot::egui::Ui, view: &mut rsplot::ImageView) {
     use rsplot::egui;
     let value = view.value_changed();
@@ -43,13 +37,22 @@ pub(crate) fn show_image_view_with_value(ui: &mut rsplot::egui::Ui, view: &mut r
 }
 
 /// Render the "value under the cursor" readout for an [`rsplot::ImageView`],
-/// mirroring the silx `PositionInfo` "Data" column. `ImageView`'s own readout
-/// shows the cursor's x, y only; the pixel value under the cursor is a separate
-/// query ([`rsplot::ImageView::value_changed`]), so it is drawn here. A fixed
-/// placeholder keeps the row height stable when the cursor is off the image.
-pub(crate) fn value_readout(ui: &mut rsplot::egui::Ui, value: Option<(f64, f64, f64)>) {
+/// mirroring the silx `PositionInfo` "Data" column. `ImageView` draws no
+/// readout of its own (silx reports the pixel in the main window's status
+/// bar); the pixel under the cursor is [`rsplot::ImageView::value_changed`].
+/// A fixed placeholder keeps the row height stable when the cursor is off the
+/// image.
+pub(crate) fn value_readout(
+    ui: &mut rsplot::egui::Ui,
+    value: Option<(f64, f64, rsplot::PixelValue)>,
+) {
     let text = match value {
-        Some((col, row, v)) => format!("value @ ({col:.0}, {row:.0}) = {v:.6}"),
+        Some((col, row, rsplot::PixelValue::Scalar(v))) => {
+            format!("value @ ({col:.0}, {row:.0}) = {v:.6}")
+        }
+        Some((col, row, colour)) => {
+            format!("value @ ({col:.0}, {row:.0}) {}", colour.status_text())
+        }
         None => "value @ —".to_owned(),
     };
     ui.label(text);

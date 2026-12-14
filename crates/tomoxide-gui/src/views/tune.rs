@@ -163,10 +163,6 @@ impl TuneView {
         preview_plot.set_side_histogram_displayed(false);
         preview_plot.set_interactive_colorbar(true);
         preview_plot.image_plot_mut().set_graph_title("preview");
-        // Empty the x,y position-info bar so the image fills exactly the
-        // available height (value_readout reports col, row, value); see
-        // views::show_image_view_with_value.
-        *preview_plot.position_info_mut() = rsplot::PositionInfo::new(Vec::new());
         let compare = CompareImages::new(render_state, 40);
         let mut lam_stack = ImageStack::new(render_state, 42);
         lam_stack.set_table_visible(false);
@@ -422,7 +418,7 @@ impl TuneView {
                 );
             }
         }
-        self.lam_stack.set_current(corner_index(&lx, &ly));
+        let _ = self.lam_stack.set_current(corner_index(&lx, &ly));
         self.lam_sweep = Some(LambdaSweep {
             lambdas,
             residual,
@@ -484,7 +480,7 @@ impl TuneView {
                 egui::Panel::bottom("lam_curve")
                     .resizable(true)
                     .default_size(230.0)
-                    .show_inside(ui, |ui| self.lambda_curve_panel(ui));
+                    .show(ui, |ui| self.lambda_curve_panel(ui));
                 self.lam_stack.ui(ui);
             });
         self.lam_window_open = open;
@@ -503,7 +499,7 @@ impl TuneView {
         {
             let (x, y) = resp.transform.pixel_to_data(pos);
             if let Some(i) = nearest_point(&lx, &ly, x, y) {
-                self.lam_stack.set_current(i);
+                let _ = self.lam_stack.set_current(i);
             }
         }
         let i = self.lam_stack.current();
@@ -668,13 +664,12 @@ impl TuneView {
         };
         let mut all = a.data.clone();
         all.extend_from_slice(&b.data);
-        let cmap = super::autoscale_viridis(&all);
+        *self.compare.colormap_mut() = super::autoscale_viridis(&all);
         let _ = self.compare.set_images(
             (a.nx as u32, a.ny as u32),
             &a.data,
             (b.nx as u32, b.ny as u32),
             &b.data,
-            cmap,
         );
     }
 
@@ -891,7 +886,7 @@ impl TuneView {
         egui::Panel::left("tune_params")
             .resizable(true)
             .default_size(320.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.params_panel(ui, &meta);
                     ui.separator();
@@ -1004,7 +999,6 @@ impl TuneView {
             // A/B comparison of the pinned and the latest preview.
             self.compare.show_toolbar(ui);
             self.compare.show(ui);
-            self.compare.show_status_bar(ui);
         } else {
             self.preview_plot.show_toolbar(ui);
             if self.current.is_some() {

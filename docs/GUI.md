@@ -1,7 +1,7 @@
 # tomoxide — GUI design (`tomoxide-gui`)
 
 This document is the design for a desktop GUI for tomoxide: a new crate
-`crates/tomoxide-gui` built on [rsplot] (egui 0.34 + wgpu scientific plotting,
+`crates/tomoxide-gui` built on [rsplot] (egui 0.38 + wgpu scientific plotting,
 a silx port) for every scientific view, and on rsplot's sibling crate `rsdm`
 (a PyDM-style EPICS display/data-engine layer) for live PVAccess data. It
 covers three workflows in one application:
@@ -319,7 +319,7 @@ white-line / edge-shift method is standard XANES analysis. No third-party IP.
 
 ### 3.1 In the repository, outside the workspace
 
-rsplot is `edition = "2024"`, `rust-version = "1.92"`; the tomoxide workspace
+rsplot is `edition = "2024"`, `rust-version = "1.95"`; the tomoxide workspace
 is `edition = "2021"` with a declared MSRV of `1.89` (`rust-toolchain.toml`
 pins `stable`, so day-to-day builds are on a current toolchain — the MSRV is
 a compatibility promise, not the dev toolchain).
@@ -327,7 +327,7 @@ a compatibility promise, not the dev toolchain).
 If `tomoxide-gui` were a workspace **member**, rsplot would enter the
 workspace dependency graph, and cargo parses every member and path-dependency
 manifest on *every* command — an `edition = "2024"` manifest is rejected by
-cargo < 1.85, so the repository's effective MSRV would silently become 1.92
+cargo < 1.85, so the repository's effective MSRV would silently become 1.95
 for all commands. `default-members` does not help; manifests are parsed at
 workspace load regardless of build selection.
 
@@ -335,7 +335,7 @@ workspace load regardless of build selection.
 
 - Root `Cargo.toml`: `exclude = ["crates/tomoxide-gui"]`.
 - `crates/tomoxide-gui/Cargo.toml`: its own empty `[workspace]`,
-  `edition = "2024"`, `rust-version = "1.92"`, its own committed
+  `edition = "2024"`, `rust-version = "1.95"`, its own committed
   `Cargo.lock`.
 - `cargo build --workspace` at the root still parses and builds on a 1.89
   toolchain (the MSRV guarantee stays CI-checkable). The GUI builds with
@@ -343,31 +343,30 @@ workspace load regardless of build selection.
   justfile/Makefile; separate CI job on stable).
 - Accepted costs: a second lockfile, no `workspace.dependencies`
   inheritance, no `-p tomoxide-gui` from the root.
-- **Convergence plan**: when the workspace MSRV is raised to ≥ 1.92, fold
+- **Convergence plan**: when the workspace MSRV is raised to ≥ 1.95, fold
   the crate into the workspace and delete the exclusion.
 
 ### 3.2 Dependencies
 
 - `tomoxide = { path = "../tomoxide", features = ["config"] }` (§5).
-- `rsplot` / `rsdm`: **crates.io releases** (`rsplot = "=0.5.0"` now; `rsdm`
-  when Live/M3 lands), with a commented-out `[patch.crates-io]` block pointing
+- `rsplot` / `rsdm`: **crates.io releases** (`rsplot = "=0.8.1"`,
+  `rsdm = "=0.8.1"`), with a commented-out `[patch.crates-io]` block pointing
   at the sibling checkout for local development — CI stays reproducible from the
   registry without requiring the sibling repo. (Both were renamed from
   `siplot`/`sidm` and published to crates.io.)
-- `eframe = "0.34"` with the wgpu renderer (rsplot deliberately does not
+- `eframe = "0.38"` with the wgpu renderer (rsplot deliberately does not
   depend on eframe itself; the app owns the window).
-- **wgpu duplication**: tomoxide's optional `gpu-wgpu` backend pins wgpu 30
-  while rsplot renders through egui-wgpu 0.34's re-export (a different
-  major). The two coexist (types never cross — the recon `Engine` owns its
-  own instance; rsplot renders through eframe's `RenderState`), but at a
-  compile-time cost, so the GUI's default features enable tomoxide `cuda`
-  and **not** `gpu-wgpu`.
+- **wgpu**: tomoxide's optional `gpu-wgpu` backend pins wgpu 30, the version
+  egui-wgpu 0.38 renders through, so the tree builds one wgpu. The recon
+  `Engine` would still own a second instance (types never cross; rsplot
+  renders through eframe's `RenderState`) and buys the GUI nothing, so the
+  GUI does **not** enable `gpu-wgpu`.
 
 ### 3.3 Module layout
 
 ```text
 crates/tomoxide-gui/
-  Cargo.toml            # own workspace, edition 2024, rust-version 1.92
+  Cargo.toml            # own workspace, edition 2024, rust-version 1.95
   src/
     main.rs             # eframe bootstrap (wgpu renderer)
     app.rs              # TomoxideApp: mode rail, status bar, log pane

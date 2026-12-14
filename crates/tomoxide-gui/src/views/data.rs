@@ -76,14 +76,6 @@ impl DataView {
         sino_plot.set_show_colorbar(false);
         sino_plot.image_plot_mut().set_keep_data_aspect_ratio(false);
         sino_plot.image_plot_mut().set_graph_title("sinogram");
-        // Empty the x,y position-info bar: ImageView appends it *after* the
-        // image, so with it the widget's content is taller than the height it
-        // was given. The sinogram lives in a resizable Panel::bottom, and an
-        // egui panel stores its content rect as next frame's size — so that
-        // mismatch forms a size<->content feedback loop that collapses (or
-        // grows) the panel. Emptied, the image fills exactly the available
-        // height; value_readout below already reports col, row, value.
-        *sino_plot.position_info_mut() = rsplot::PositionInfo::new(Vec::new());
         DataView {
             path_input: String::new(),
             format_name: String::new(),
@@ -267,7 +259,7 @@ impl DataView {
         egui::Panel::left("data_side")
             .resizable(true)
             .default_size(360.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.heading("Dataset");
                 egui::Grid::new("data_meta_grid")
                     .striped(true)
@@ -310,14 +302,14 @@ impl DataView {
             });
 
         // Resizable: the sinogram content is built to consume exactly the
-        // available height (empty position-info bar in `new`; readout pinned to
-        // the bottom in show_image_view_with_value), so content == available and
+        // available height (readout pinned to the bottom in
+        // show_image_view_with_value), so content == available and
         // the panel's content-driven size is a stable fixed point at whatever
         // height the user drags to — no collapse, no push.
         egui::Panel::bottom("data_sino")
             .resizable(true)
             .default_size(320.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("detector row");
                     ui.add(egui::Slider::new(

@@ -143,7 +143,7 @@ impl CenterView {
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(i, _)| i)
             .unwrap_or(0);
-        self.stack.set_current(best);
+        let _ = self.stack.set_current(best);
         self.sweep = Some(Sweep {
             centers,
             metric,
@@ -215,12 +215,12 @@ impl CenterView {
         egui::Panel::left("center_side")
             .resizable(true)
             .default_size(340.0)
-            .show_inside(ui, |ui| self.side_panel(ui, jobs, &meta));
+            .show(ui, |ui| self.side_panel(ui, jobs, &meta));
 
         egui::Panel::bottom("center_metric")
             .resizable(true)
             .default_size(220.0)
-            .show_inside(ui, |ui| self.metric_panel(ui));
+            .show(ui, |ui| self.metric_panel(ui));
 
         // Remaining central space: the candidate montage.
         if self.sweep.is_some() {
@@ -414,7 +414,7 @@ impl CenterView {
         {
             let (x, _y) = resp.transform.pixel_to_data(pos);
             if let Some(i) = nearest_index(&sweep.centers, x as f32) {
-                self.stack.set_current(i);
+                let _ = self.stack.set_current(i);
             }
         }
         // Title doubles as the metric readout for the shown frame.

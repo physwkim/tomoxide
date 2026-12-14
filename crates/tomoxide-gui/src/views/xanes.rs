@@ -823,7 +823,7 @@ impl XanesView {
         egui::Panel::left("xanes_side")
             .resizable(true)
             .default_size(380.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui, log));
             });
 
