@@ -137,7 +137,7 @@ impl LiveView {
         egui::Panel::left("live_controls")
             .resizable(true)
             .default_size(360.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.control_panel(ui, log));
             });
 

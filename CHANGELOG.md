@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **`tomoxide-gui` now depends on `rsplot` / `rsdm` `=0.8.1`** (was `=0.5.5`)
+  and eframe 0.38, and needs Rust 1.95. Its lock no longer holds the yanked
+  rust-zstd 0.1.0, and rsplot links no libcups, so building it needs no
+  `libcups2-dev`. egui 0.38 draws taller widgets than 0.34.
+
 ## [0.16.0] - 2026-12-13
 
 ### Added

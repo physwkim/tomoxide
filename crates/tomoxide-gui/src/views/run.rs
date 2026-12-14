@@ -610,7 +610,7 @@ impl RunView {
         egui::Panel::left("run_params")
             .resizable(true)
             .default_size(340.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     let idle = self.active.is_none();
                     if let Some(meta) = &meta {

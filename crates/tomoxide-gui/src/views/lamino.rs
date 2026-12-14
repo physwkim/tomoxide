@@ -179,7 +179,6 @@ impl LaminoView {
         mean_view
             .image_plot_mut()
             .set_graph_title("mean projection — the rings are centred on the axis");
-        *mean_view.position_info_mut() = rsplot::PositionInfo::new(Vec::new());
 
         let mut center_stack = ImageStack::new(render_state, 152);
         center_stack.set_table_visible(false);
@@ -306,7 +305,7 @@ impl LaminoView {
             focus,
         };
         if let Some(v) = sweep.judge() {
-            self.center_stack.set_current(v.best().0);
+            let _ = self.center_stack.set_current(v.best().0);
             // Only a resolved sweep hands back a value; a railed, ambiguous or
             // flat one is shown, never adopted.
             if let Some(value) = v.resolved() {
@@ -345,7 +344,7 @@ impl LaminoView {
         let frames: Vec<Option<Frame>> = self.tilts.iter().map(|t| Some(t.layer.clone())).collect();
         self.tilt_stack.set_frames(frames);
         self.tilt_stack.set_colormap(cmap);
-        self.tilt_stack.set_current(self.tilts.len() - 1);
+        let _ = self.tilt_stack.set_current(self.tilts.len() - 1);
         self.refresh_tilt_curves();
     }
 
@@ -637,7 +636,7 @@ impl LaminoView {
                     if let Some(sweep) = &self.center_sweep
                         && let Some(i) = nearest_index(&sweep.cands, x as f32)
                     {
-                        self.center_stack.set_current(i);
+                        let _ = self.center_stack.set_current(i);
                     }
                 }
             });
@@ -773,7 +772,7 @@ impl LaminoView {
                         let (x, _y) = resp.transform.pixel_to_data(pos);
                         let cands: Vec<f32> = self.tilts.iter().map(|t| t.score.tilt_deg).collect();
                         if let Some(i) = nearest_index(&cands, x as f32) {
-                            self.tilt_stack.set_current(i);
+                            let _ = self.tilt_stack.set_current(i);
                             self.refresh_z_curve();
                         }
                     }

@@ -296,8 +296,8 @@ mod tests {
     use epics_pva_rs::FieldDesc;
     use epics_pva_rs::nt::NTScalar;
     use epics_pva_rs::nt::nd_array::{
-        NdAlarm, NdArrayBuffer, NdCodec, NdDimension, NdTimeStamp, NtNdArray, nt_nd_array_desc,
-        nt_nd_array_value,
+        NdAlarm, NdArrayBuffer, NdCodec, NdDimension, NdDisplay, NdTimeStamp, NtNdArray,
+        nt_nd_array_desc, nt_nd_array_value,
     };
     use epics_pva_rs::pvdata::ScalarType;
     use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
@@ -325,6 +325,8 @@ mod tests {
             data_time_stamp: NdTimeStamp::default(),
             alarm: NdAlarm::default(),
             time_stamp: NdTimeStamp::default(),
+            descriptor: String::new(),
+            display: NdDisplay::default(),
             attribute: Vec::new(),
         }
     }
@@ -382,7 +384,7 @@ mod tests {
                 source,
                 "SIM:Image",
                 nt_nd_array_desc(),
-                nt_nd_array_value(&nd_array(NdArrayBuffer::UShort(frame.clone()))),
+                nt_nd_array_value(&nd_array(NdArrayBuffer::UShort(frame.clone().into()))),
             );
             scalar_double(source, "SIM:Theta", 90.0);
             scalar_int(source, "SIM:Width", nx as i32);
@@ -441,7 +443,7 @@ mod tests {
                 source,
                 "SIM2:Image",
                 nt_nd_array_desc(),
-                nt_nd_array_value(&nd_array(NdArrayBuffer::UShort(frame.clone()))),
+                nt_nd_array_value(&nd_array(NdArrayBuffer::UShort(frame.clone().into()))),
             );
         });
         let addrs = PvaAddrs {

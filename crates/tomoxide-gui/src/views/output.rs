@@ -371,11 +371,7 @@ impl OutputView {
         let mut hist_plot = Plot1D::new(render_state, 100);
         hist_plot.set_graph_title("histogram — click sets the nearer bound");
         let mut field = ScalarFieldView::new(render_state, 0);
-        field.add_auto_isosurface(
-            render_state,
-            rsplot::mean_plus_std,
-            egui::Color32::from_rgb(255, 70, 90),
-        );
+        field.add_auto_isosurface(rsplot::mean_plus_std, egui::Color32::from_rgb(255, 70, 90));
         OutputView {
             path_input: String::new(),
             source: None,
@@ -598,7 +594,7 @@ impl OutputView {
         egui::Panel::left("output_side")
             .resizable(true)
             .default_size(360.0)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.side_panel(ui, log));
             });
 
