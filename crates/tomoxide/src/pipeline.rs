@@ -381,7 +381,7 @@ impl ReconSteps {
                 ds,
                 geom,
                 &chunk_geom,
-                algorithm,
+                (algorithm, chunk.min(nz)),
                 params,
                 prep,
             )?;
@@ -511,10 +511,11 @@ impl ReconSteps {
 
         // read thread → compute (one worker per device part) → write thread,
         // each bounded. The reader learns the slice count, so it divides the
-        // rows over the devices and hands compute the parts and their channels.
+        // rows over the devices and hands compute the parts, their channels and
+        // the rows one device's reconstructor would be sized to.
         type ChunkRx = std::sync::mpsc::Receiver<(usize, usize, ChunkMsg)>;
-        let (plan_tx, plan_rx) =
-            std::sync::mpsc::sync_channel::<Vec<(crate::cuda::DevicePart, ChunkRx)>>(1);
+        type Plan = (usize, Vec<(crate::cuda::DevicePart, ChunkRx)>);
+        let (plan_tx, plan_rx) = std::sync::mpsc::sync_channel::<Plan>(1);
         let (write_tx, write_rx) =
             std::sync::mpsc::sync_channel::<(usize, usize, Volume<f32>)>(PIPELINE_DEPTH);
         // One-shot: the reader thread (which owns `read_sizes`) hands the total
@@ -573,7 +574,7 @@ impl ReconSteps {
                     txs.push(tx);
                     plan.push((p, rx));
                 }
-                if plan_tx.send(plan).is_err() {
+                if plan_tx.send((chunk.min(z1 - z0), plan)).is_err() {
                     return Ok(());
                 }
                 // CUDA's device-resident raw path wants chunks read straight into a
@@ -674,7 +675,7 @@ impl ReconSteps {
             let compute = match plan_rx.recv() {
                 // The reader died before planning; its join below owns the error.
                 Err(_) => Ok(()),
-                Ok(plan) => {
+                Ok((max_rows, plan)) => {
                     let parts: Vec<_> = plan.iter().map(|(p, _)| *p).collect();
                     let rxs: Vec<_> = plan
                         .into_iter()
@@ -694,7 +695,7 @@ impl ReconSteps {
                             &self.cancel,
                             backend,
                             geom,
-                            algorithm,
+                            (algorithm, max_rows),
                             params,
                             prep,
                         )
@@ -773,7 +774,7 @@ fn compute_chunks(
     cancel: &CancelToken,
     backend: &dyn crate::backend::Backend,
     geom: &Geometry,
-    algorithm: Algorithm,
+    (algorithm, max_rows): (Algorithm, usize),
     params: &ReconParams,
     prep: &PrepOptions,
 ) -> Result<()> {
@@ -816,7 +817,7 @@ fn compute_chunks(
                     theta,
                     geom,
                     &chunk_geom,
-                    algorithm,
+                    (algorithm, max_rows),
                     params,
                     prep,
                 )?;
@@ -831,7 +832,7 @@ fn compute_chunks(
                 ds,
                 geom,
                 &chunk_geom,
-                algorithm,
+                (algorithm, max_rows),
                 params,
                 prep,
             )?,
@@ -866,8 +867,9 @@ fn chunk_geometry(geom: &Geometry, r0: usize, r1: usize) -> Geometry {
 /// pipeline.
 ///
 /// On the first chunk it asks the backend for a handle-reusing
-/// [`StreamingAnalytic`] sized to that chunk's `nz` (the largest, since chunks
-/// shrink), and reuses it for every later chunk — so a streaming run pays the
+/// [`StreamingAnalytic`] sized to the run's largest chunk, `max_rows` (what one
+/// device's first chunk is, even where a device part starts with a shorter
+/// one), and reuses it for every later chunk — so a streaming run pays the
 /// FBP-filter / back-projection setup (cuFFT plans, f16 texture arrays) **once**
 /// instead of per chunk. `slot` carries it across calls: `None` = not yet built,
 /// `Some(None)` = the backend declined for this algorithm (CPU backend,
@@ -893,12 +895,12 @@ fn chunk_to_volume(
     ds: Dataset<f32>,
     geom: &Geometry,
     chunk_geom: &Geometry,
-    algorithm: Algorithm,
+    (algorithm, max_rows): (Algorithm, usize),
     params: &ReconParams,
     prep: &PrepOptions,
 ) -> Result<Volume<f32>> {
-    // Build the reusable reconstructor on the first chunk, sized to that chunk's
-    // (largest) projection dims.
+    // Build the reusable reconstructor on the first chunk, sized to the run's
+    // largest chunk of `max_rows` rows.
     ensure_slot(
         slot,
         backend,
@@ -906,7 +908,7 @@ fn chunk_to_volume(
         params,
         geom,
         ds.data.n_cols(),
-        ds.data.n_rows(),
+        max_rows,
     )?;
     // Device-resident fast path. The reconstructor applies any GPU-ported stripe
     // method itself and returns `Ok(None)` when it cannot (no device path, or the
@@ -948,7 +950,7 @@ fn raw_chunk_to_volume(
     theta: Vec<f32>,
     geom: &Geometry,
     chunk_geom: &Geometry,
-    algorithm: Algorithm,
+    (algorithm, max_rows): (Algorithm, usize),
     params: &ReconParams,
     prep: &PrepOptions,
 ) -> Result<Volume<f32>> {
@@ -957,8 +959,8 @@ fn raw_chunk_to_volume(
     // trailing) chunk occupies only its `need`-element prefix.
     let need = nproj * rows * nx;
     let raw = &data.as_slice()[..need];
-    // Reconstructor sized to this (largest, first) chunk: ncols = nx, nz = rows.
-    ensure_slot(slot, backend, algorithm, params, geom, nx, rows)?;
+    // Reconstructor sized to the run's largest chunk: ncols = nx, nz = max_rows.
+    ensure_slot(slot, backend, algorithm, params, geom, nx, max_rows)?;
     if let Some(Some(s)) = slot.as_mut() {
         if let Some(vol) = s.reconstruct_chunk_raw(
             raw,
@@ -1201,6 +1203,67 @@ mod multi_device_tests {
             diff <= 2e-6 * peak,
             "fourierrec max |Δ| {diff:e} of peak {peak:e}"
         );
+    }
+
+    // 37 rows in chunks of 8 over three parts leave the last part one 5-row
+    // chunk. Its reconstructor is sized as one device's, to a whole chunk, so
+    // fourierrec pairs its slices as one device does: within the atomicAdd
+    // floor two runs on one device differ by (1e-6 of the peak).
+    #[test]
+    fn a_part_shorter_than_a_chunk_reconstructs_as_one_device() {
+        if CudaBackend::new().is_err() || crate::cuda::selected_devices().len() < 2 {
+            eprintln!("skipping: fewer than two CUDA devices");
+            return;
+        }
+        let engine = Engine::new(BackendKind::Cuda).unwrap();
+        let (nproj, nz, nx, chunk) = (180, 37, 64, 8);
+        let data = Array3::from_shape_fn((nproj, nz, nx), |(p, z, x)| {
+            let (t, u) = (p as f32 * 0.035, x as f32 / nx as f32 - 0.5);
+            let d = u - 0.2 * t.cos() - 0.05 * (z as f32 * 0.3).sin();
+            (-(1.5 * (-d * d * 60.0).exp() + 0.3 * (-u * u * 8.0).exp())).exp()
+        });
+        let theta: Vec<f32> = (0..nproj)
+            .map(|p| p as f32 * std::f32::consts::PI / nproj as f32)
+            .collect();
+        let ds = Dataset {
+            data: Tomo::new(data, Layout::Projection),
+            flat: None,
+            dark: None,
+            theta: theta.clone(),
+        };
+        let geom = Geometry::parallel(crate::Angles(theta), nx, nz, 1.0);
+        let run = |devices: &str| {
+            std::env::set_var("TOMOXIDE_CUDA_DEVICES", devices);
+            let parts = crate::cuda::device_parts(nz, chunk, nz * nx * nx * nproj, 1);
+            let vol = Arc::new(Mutex::new(Array3::zeros((nz, nx, nx))));
+            let (ds, out) = (ds.clone(), Arc::clone(&vol));
+            let mut steps = ReconSteps::new(chunk);
+            steps.min_part_work = 1;
+            steps
+                .run_streaming_pipelined(
+                    move || Ok(Box::new(MemReader(ds)) as Box<dyn DatasetReader>),
+                    move || Ok(Box::new(Collect(out)) as Box<dyn VolumeWriter>),
+                    &geom,
+                    Algorithm::Fourierrec,
+                    &ReconParams::default(),
+                    &PrepOptions::default(),
+                    &engine,
+                )
+                .unwrap();
+            std::env::remove_var("TOMOXIDE_CUDA_DEVICES");
+            let lens: Vec<usize> = parts.iter().map(|p| p.len).collect();
+            let vol = vol.lock().unwrap().clone();
+            (lens, vol)
+        };
+        let (_, one) = run("0");
+        let (lens, three) = run("0,1,0");
+        assert_eq!(lens, [16, 16, 5]);
+        let peak = one.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let diff = one
+            .iter()
+            .zip(&three)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(diff <= 2e-6 * peak, "max |Δ| {:e} of the peak", diff / peak);
     }
 
     /// A CUDA-like backend whose streamed reconstruction of the chunk starting at
