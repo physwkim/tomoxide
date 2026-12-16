@@ -9840,40 +9840,20 @@ mod cuda_impl {
         (pairs * 2).max(2)
     }
 
-    /// One device-pinned rayon pool per selected GPU, built once. Each pool's
-    /// worker threads call `cudaSetDevice` at startup, so their `cudaMalloc`,
-    /// cuFFT plans (thread-local cache), and per-thread default stream all land
-    /// on that GPU. Host cores are split evenly across the pools.
-    struct DevicePools {
-        devices: Vec<i32>,
-        pools: Vec<ThreadPool>,
-    }
-
-    fn device_pools() -> &'static DevicePools {
-        static POOLS: OnceLock<DevicePools> = OnceLock::new();
-        POOLS.get_or_init(|| {
-            let devices = selected_devices();
-            let total = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1);
-            let per = (total / devices.len().max(1)).max(1);
-            let pools = devices
-                .iter()
-                .map(|&dev| {
-                    ThreadPoolBuilder::new()
-                        .num_threads(per)
-                        .start_handler(move |_| {
-                            // A start handler cannot return an error and `dev` is in
-                            // range (`selected_devices`); a refused bind leaves the
-                            // worker on device 0.
-                            let _ = unsafe { ffi::tomoxide_cuda_set_device(dev) };
-                        })
-                        .build()
-                        .expect("build cuda device pool")
-                })
-                .collect();
-            DevicePools { devices, pools }
-        })
+    /// The pool [`for_each_slice`](crate::backend::Fft::for_each_slice) runs
+    /// device `dev`'s slices on when `devices` devices share the host cores:
+    /// [`slice_pool`] sized to the device's in-flight cap, so a device has the
+    /// same pool whichever thread or part asks for it first.
+    fn device_slice_pool(dev: i32, devices: usize, n: usize) -> Result<&'static ThreadPool> {
+        let cores = std::thread::available_parallelism()
+            .map(|c| c.get())
+            .unwrap_or(1);
+        let threads = (cores / devices.max(1)).max(1);
+        let total = {
+            let _pin = Pin::new(dev)?;
+            device_total_bytes()
+        };
+        Ok(slice_pool(dev, max_inflight(n, total, threads)))
     }
 
     /// A device-pinned rayon pool sized to exactly `nthreads`, built once per
@@ -9888,7 +9868,7 @@ mod cuda_impl {
     /// reconstruction sees no free memory and collapses to a serial cap). Pinning
     /// the loop to `nthreads = max_inflight` makes plan-count == concurrency ==
     /// cap by construction — one number governs both. Pools are leaked (process
-    /// lifetime, like `device_pools`) so plans persist and are reused; only a
+    /// lifetime) so plans persist and are reused; only a
     /// handful of distinct `(device, nthreads)` keys arise per run.
     fn slice_pool(device: i32, nthreads: usize) -> &'static ThreadPool {
         static REG: OnceLock<Mutex<HashMap<(i32, usize), &'static ThreadPool>>> = OnceLock::new();
@@ -9962,8 +9942,8 @@ mod cuda_impl {
             out: &mut Array3<f32>,
             f: &(dyn Fn(usize, ArrayViewMut2<f32>) -> Result<()> + Sync),
         ) -> Result<()> {
-            let dp = device_pools();
-            let d = dp.devices.len();
+            let devices = selected_devices();
+            let d = devices.len();
             let n = out.shape()[1]; // square recon grid width, before `out` is borrowed
             let slabs: Vec<ArrayViewMut2<f32>> = out.axis_iter_mut(Axis(0)).collect();
             let nz = slabs.len();
@@ -9973,10 +9953,7 @@ mod cuda_impl {
             // (see `slice_pool` / `max_inflight`). Total VRAM (queried on a pinned
             // worker) gives a stable cap that does not collapse once plans cache.
             if d <= 1 {
-                let threads = dp.pools[0].current_num_threads();
-                let total = dp.pools[0].install(device_total_bytes);
-                let inflight = max_inflight(n, total, threads);
-                let pool = slice_pool(dp.devices[0], inflight);
+                let pool = device_slice_pool(*devices.first().unwrap_or(&0), 1, n)?;
                 return pool.install(move || {
                     slabs
                         .into_par_iter()
@@ -10002,17 +9979,12 @@ mod cuda_impl {
             std::thread::scope(|scope| -> Result<()> {
                 let handles: Vec<_> = chunks
                     .into_iter()
-                    .zip(dp.pools.iter())
-                    .zip(dp.devices.iter())
-                    .map(|(((off, chunk), pool), &dev)| {
+                    .zip(devices.iter())
+                    .map(|((off, chunk), &dev)| {
                         scope.spawn(move || -> Result<()> {
-                            // Size this device's per-slice pool to its in-flight
-                            // cap (total VRAM queried on a worker pinned to `dev`),
-                            // matching the single-GPU path so plan-count == cap.
-                            let threads = pool.current_num_threads();
-                            let total = pool.install(device_total_bytes);
-                            let inflight = max_inflight(n, total, threads);
-                            let spool = slice_pool(dev, inflight);
+                            // This device's per-slice pool, sized to its in-flight
+                            // cap as on one device, so plan-count == cap.
+                            let spool = device_slice_pool(dev, d, n)?;
                             spool.install(|| {
                                 chunk
                                     .into_par_iter()

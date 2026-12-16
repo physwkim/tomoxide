@@ -37,6 +37,8 @@ int tomoxide_cuda_device_count() {
 }
 // Bind the calling host thread to a device (for multi-GPU pools). 0 on success.
 int tomoxide_cuda_set_device(int dev) { return (int) cudaSetDevice(dev); }
+// The calling thread's current device into `*dev`. 0 on success.
+int tomoxide_cuda_get_device(int* dev) { return (int) cudaGetDevice(dev); }
 // Name of the current device, copied (NUL-terminated) into `buf` of capacity
 // `len`. 0 on success; non-zero cudaError_t otherwise. Used to key the chunk
 // cache so a tuning measured on one GPU is not reused on a different model.

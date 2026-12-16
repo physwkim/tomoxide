@@ -334,3 +334,61 @@ fn a_thread_runs_the_fft_on_one_device_then_another() {
     let d = max_rel(&on0, &on1);
     assert!(d <= 2e-6, "max |Δ| {d:e} of the peak");
 }
+
+/// The devices `for_each_slice` runs `nz` slices on, from this thread.
+fn slice_devices(nz: usize) -> std::collections::BTreeSet<i32> {
+    let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut out = Array3::zeros((nz, 4, 4));
+    crate::backend::Fft::for_each_slice(&CudaBackend, &mut out, &|_, _| {
+        let mut dev = -1;
+        assert_eq!(unsafe { ffi::tomoxide_cuda_get_device(&mut dev) }, 0);
+        seen.lock().unwrap().insert(dev);
+        Ok(())
+    })
+    .unwrap();
+    seen.into_inner().unwrap()
+}
+
+/// `for_each_slice` from a part on device 1, and from this thread, in `order`.
+fn slice_devices_in_order(part_first: bool) {
+    if !two_devices() {
+        return;
+    }
+    let part = [DevicePart {
+        dev: 1,
+        start: 0,
+        len: 1,
+    }];
+    let in_part = || {
+        on_parts(&part, &crate::pipeline::CancelToken::new(), |_| {
+            Ok(slice_devices(8))
+        })
+        .unwrap()[0]
+            .clone()
+    };
+    let (inside, outside) = match part_first {
+        true => {
+            let inside = in_part();
+            (inside, slice_devices(8))
+        }
+        false => {
+            let outside = slice_devices(8);
+            (in_part(), outside)
+        }
+    };
+    let all: std::collections::BTreeSet<i32> = selected_devices().into_iter().collect();
+    assert_eq!(inside, [1].into());
+    assert_eq!(outside, all);
+}
+
+// for_each_slice runs on the devices selected where it is called: a part's
+// device alone, or all of them, whichever asks first.
+#[test]
+fn slices_run_on_the_callers_devices_part_first() {
+    slice_devices_in_order(true);
+}
+
+#[test]
+fn slices_run_on_the_callers_devices_whole_first() {
+    slice_devices_in_order(false);
+}

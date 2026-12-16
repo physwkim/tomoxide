@@ -22,6 +22,9 @@ unsafe extern "C" {
     /// Bind the calling host thread to a device (multi-GPU pools); 0 on success.
     #[must_use]
     pub fn tomoxide_cuda_set_device(dev: i32) -> i32;
+    /// `cudaGetDevice` — the calling thread's current device; 0 on success.
+    #[must_use]
+    pub fn tomoxide_cuda_get_device(dev: *mut i32) -> i32;
     /// Name of the current device, written NUL-terminated into `buf` (capacity
     /// `len` bytes); 0 on success, non-zero `cudaError_t` otherwise.
     #[must_use]
