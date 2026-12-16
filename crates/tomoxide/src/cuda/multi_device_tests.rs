@@ -130,6 +130,31 @@ fn lamino(devices: &str, proj: &Tomo<f32>, geom: &Geometry, algorithm: Algorithm
     })
 }
 
+// Laminography fourierrec split over its depth-frequency and y-frequency rows:
+// stages 2 and 3 grid with atomicAdd, so two runs on one device already differ
+// (3.5e-7 of the peak at 1024², 3600 angles); the split adds nothing to that,
+// and 2e-6 of the peak leaves room over it.
+#[test]
+fn lamino_fourierrec_over_two_devices_matches_one() {
+    if !two_devices() {
+        return;
+    }
+    let (nproj, rows, n) = (2048, 256, 256);
+    let rh = lamino_recon_height(rows, 20.0);
+    let work = rh * n * n * nproj;
+    let parts = on("0,1", || {
+        device_parts(rows, 1, work, MIN_LAMINO_FOURIER_PART_WORK)
+    });
+    assert_eq!(parts.len(), 2);
+    let proj = Tomo::new(frames(nproj, rows, n), Layout::Projection);
+    let geom = lamino_geom(nproj, rows, n);
+    let one = lamino("0", &proj, &geom, Algorithm::Fourierrec);
+    let two = lamino("0,1", &proj, &geom, Algorithm::Fourierrec);
+    assert_eq!(one.len(), rh * n * n);
+    let d = max_rel(&one, &two);
+    assert!(d <= 2e-6, "max |Δ| {d:e} of the peak");
+}
+
 // Laminography linerec split over its output rows: each row sums the same
 // filtered angle chunks in the same order on either device.
 #[test]

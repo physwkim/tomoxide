@@ -124,6 +124,11 @@ pub(crate) struct DevicePart {
 /// took 14.2 → 14.0 ms over 10 rows and 15.9 → 14.7 ms over 30.
 pub(crate) const MIN_PART_WORK: usize = 1 << 28;
 
+/// [`MIN_PART_WORK`] for laminography fourierrec, whose second device repeats
+/// stage 1 and exchanges `p11` through the host. Two running RTX 5090s took
+/// 0.40 → 0.42 s at 274×256² px × 1800 angles, 0.69 → 0.61 s at 3600.
+pub(crate) const MIN_LAMINO_FOURIER_PART_WORK: usize = 1 << 34;
+
 /// How every multi-device job is divided: `0..units`, a job of `work`
 /// voxel-angle updates spread evenly over its units, in contiguous near-equal
 /// parts, one per device of `devices` in order, over as many devices as each
@@ -7951,6 +7956,522 @@ mod cuda_impl {
         Ok(())
     }
 
+    /// The sizes, USFFT parameters and projection filter of one Fourier/USFFT
+    /// laminography reconstruction, as each device-resident stage reads them.
+    struct LamPlan {
+        phi: f32,
+        nproj: usize,
+        deth: usize,
+        detw: usize,
+        n0: usize,
+        n1: usize,
+        rh: usize,
+        m0: usize,
+        mu0: f32,
+        m1: usize,
+        mu1: f32,
+        m2: usize,
+        mu2: f32,
+        gx: usize,
+        gy: usize,
+        ng: usize,
+        filt: Vec<f32>,
+        pad: usize,
+        ne: usize,
+        /// The rotation-center linear phase.
+        shift: f32,
+    }
+
+    impl LamPlan {
+        fn new(proj: &[f32], theta: &[f32], p: LamFourierParams) -> Result<Self> {
+            let LamFourierParams {
+                phi,
+                n,
+                rh,
+                center,
+                filter,
+            } = p;
+            let nproj = theta.len();
+            let detw = n;
+            let deth = proj.len() / (nproj * n);
+            if proj.len() != nproj * deth * detw {
+                return Err(Error::InvalidParam(
+                    "lamino fourierrec: proj shape != [nproj, nz, n]".into(),
+                ));
+            }
+            let (n0, n1) = (detw, n);
+            let (m0, mu0) = lam_usfft_params(n0);
+            let (m1, mu1) = lam_usfft_params(n1);
+            let (m2, mu2) = lam_usfft_params(rh);
+            let (filt, pad) = crate::recon::lamino::projection_filter(filter, detw)?;
+            Ok(LamPlan {
+                phi,
+                nproj,
+                deth,
+                detw,
+                n0,
+                n1,
+                rh,
+                m0,
+                mu0,
+                m1,
+                mu1,
+                m2,
+                mu2,
+                gx: 2 * n0 + 2 * m0,
+                gy: 2 * n1 + 2 * m1,
+                ng: 2 * rh + 2 * m2,
+                ne: filt.len(),
+                filt,
+                pad,
+                shift: detw as f32 / 2.0 - center,
+            })
+        }
+    }
+
+    /// Stage 1 on the current device: ramp_filter_center + centered 2-D FFT of
+    /// every projection, chunked over ntheta, keeping depth-frequency rows `k0 ..
+    /// k0 + kr` of each in `p22` `[nproj, kr, detw]` — written in place when
+    /// those are all of its rows. Chunks are sized from `budget` bytes.
+    ///
+    /// Conveyor: chunk ci+1's projections upload on a copy stream while chunk
+    /// ci's ramp+FFT runs on the compute (per-thread) stream; CUDA events order
+    /// the shared double buffer so a copy never overwrites a slab still being
+    /// read. Uploads stage `proj` through a [`PinnedStage`].
+    #[allow(clippy::too_many_arguments)]
+    fn lam_stage1_device(
+        proj: &[f32],
+        pl: &LamPlan,
+        filt_dev: &DevBuf,
+        wang: &DevAngleWeights,
+        norm: Option<&super::LamNorm>,
+        p22: &DevBuf,
+        (k0, kr): (usize, usize),
+        budget: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        let (nproj, deth, detw, ne, pad) = (pl.nproj, pl.deth, pl.detw, pl.ne, pl.pad);
+        let csz = 2 * std::mem::size_of::<f32>();
+        let fsz = std::mem::size_of::<f32>();
+        let null = std::ptr::null_mut::<c_void>();
+        let all_rows = kr == deth;
+        // The stage-1 input slab is double-buffered for the copy conveyor, so its
+        // per-chunk cost counts two slabs; keeping only some rows adds the chunk's
+        // whole spectra.
+        let per_theta =
+            2 * deth * detw * fsz + deth * ne * csz + if all_rows { 0 } else { deth * detw * csz };
+        let nthetac = (budget / per_theta.max(1)).clamp(1, nproj);
+        let chunks = chunk_ranges(nproj, nthetac);
+        let mut stage = PinnedStage::new(nthetac * deth * detw)?;
+        let dev_in = [
+            DevBuf::new(nthetac * deth * detw * fsz)?,
+            DevBuf::new(nthetac * deth * detw * fsz)?,
+        ];
+        let rbuf = DevBuf::new(nthetac * deth * ne * csz)?;
+        let spectra = match all_rows {
+            true => None,
+            false => Some(DevBuf::new(nthetac * deth * detw * csz)?),
+        };
+        // Fused flat/dark + minus-log frames, uploaded once (broadcast over
+        // every theta-chunk). `Some(_)` ⟹ normalize each raw chunk in stage 1.
+        let fused = lam_upload_norm(norm, nproj, deth, detw)?;
+        let cstream = Stream::new()?;
+        let ev_uploaded = [Event::new()?, Event::new()?];
+        let ev_consumed = [Event::new()?, Event::new()?];
+
+        // H2D one theta-chunk into `dev_in[slot]` on the copy stream.
+        let mut h2d = |slot: usize, t0: usize, tc: usize| -> Result<()> {
+            let frame = deth * detw;
+            stage.upload(
+                dev_in[slot].ptr,
+                &proj[t0 * frame..][..tc * frame],
+                &cstream,
+            )
+        };
+
+        // Prime: upload chunk 0.
+        let (t0, tc) = chunks[0];
+        h2d(0, t0, tc)?;
+        ev_uploaded[0].record_on(&cstream)?;
+
+        for (ci, &(t0, tc)) in chunks.iter().enumerate() {
+            check_cancel_drained(cancel)?;
+            let slot = ci % 2;
+            // Compute waits for this chunk's upload, then runs on the per-thread stream.
+            ev_uploaded[slot].wait_compute()?;
+            let din = &dev_in[slot];
+            let nlines = (tc * deth) as i64;
+            // Normalize the raw projection chunk in place before filtering.
+            if let Some(df) = &fused {
+                lam_fuse_normalize(din.ptr, t0, tc, deth, detw, df.as_ref())?;
+            }
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_ramp_pad(
+                        din.ptr,
+                        rbuf.ptr,
+                        nlines,
+                        detw as i32,
+                        ne as i32,
+                        pad as i32,
+                        null,
+                    )
+                },
+                "lam_ramp_pad",
+            )?;
+            ck(
+                unsafe { ffi::tomoxide_fft_1d(rbuf.ptr, ne, nlines as usize, 0) },
+                "lam_ramp_fft",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_ramp_mul(
+                        rbuf.ptr,
+                        filt_dev.ptr as *const f32,
+                        wang.from(t0),
+                        deth as i32,
+                        nlines,
+                        ne as i32,
+                        pl.shift,
+                        null,
+                    )
+                },
+                "lam_ramp_mul",
+            )?;
+            ck(
+                unsafe { ffi::tomoxide_fft_1d(rbuf.ptr, ne, nlines as usize, 1) },
+                "lam_ramp_ifft",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_ramp_crop(
+                        rbuf.ptr,
+                        din.ptr,
+                        nlines,
+                        detw as i32,
+                        ne as i32,
+                        pad as i32,
+                        null,
+                    )
+                },
+                "lam_ramp_crop",
+            )?;
+            // The chunk's spectra: in place in p22 when it keeps every row.
+            let spec = match &spectra {
+                None => unsafe { (p22.ptr as *mut u8).add(t0 * deth * detw * csz) as *mut c_void },
+                Some(s) => s.ptr,
+            };
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_fft2d_pre(
+                        din.ptr,
+                        spec,
+                        tc as i64,
+                        deth as i32,
+                        detw as i32,
+                        null,
+                    )
+                },
+                "lam_fft2d_pre",
+            )?;
+            // din is fully consumed; let the copy stream reuse this slot.
+            ev_consumed[slot].record_compute()?;
+            ck(
+                unsafe { ffi::tomoxide_fft_2d(spec, deth, detw, tc, 0) },
+                "lam_fft2d",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_fft2d_post(spec, tc as i64, deth as i32, detw as i32, null)
+                },
+                "lam_fft2d_post",
+            )?;
+            if spectra.is_some() {
+                let row = detw * csz;
+                ck(
+                    unsafe {
+                        ffi::tomoxide_cuda_memcpy2d_d2d_async(
+                            (p22.ptr as *mut u8).add(t0 * kr * row) as *mut c_void,
+                            kr * row,
+                            (spec as *const u8).add(k0 * row) as *const c_void,
+                            deth * row,
+                            kr * row,
+                            tc,
+                            null,
+                        )
+                    },
+                    "lam_keep_rows",
+                )?;
+            }
+            // Prefetch the next chunk into the other slot while this one
+            // computes; queued after it, so the host-side staging overlaps it.
+            if ci + 1 < chunks.len() {
+                let nslot = (ci + 1) % 2;
+                let (nt0, ntc) = chunks[ci + 1];
+                // Don't overwrite a slab whose compute has not consumed it yet.
+                if ci + 1 >= 2 {
+                    cstream.wait_event(&ev_consumed[nslot])?;
+                }
+                h2d(nslot, nt0, ntc)?;
+                ev_uploaded[nslot].record_on(&cstream)?;
+            }
+        }
+        ck(unsafe { ffi::tomoxide_cuda_sync() }, "sync")
+    }
+
+    /// Stage 2 on the current device: usfft2d_adj of depth-frequency rows `k0 ..
+    /// k0 + kr`, read from `p22` `[nproj, kr, detw]` (stage 1's rows) into `p11`
+    /// `[n1, kr, n0]`, chunked over those rows.
+    ///
+    /// gather2d reads p22 in place with (gdeth=kr, ky0) and divker2d writes p11
+    /// in place with (fdeth=kr, ky0); no host gather/scatter copies. All buffers
+    /// are allocated once (sized for the largest chunk) and reused, with an
+    /// async zero of the accumulation grid per chunk — the per-chunk malloc/free
+    /// was a source of the inter-chunk GPU stall.
+    fn lam_stage2_device(
+        pl: &LamPlan,
+        theta_dev: &DevBuf,
+        (p22, p11): (&DevBuf, &DevBuf),
+        (k0, kr): (usize, usize),
+        budget: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        let (nproj, detw, n0, n1, m0, m1) = (pl.nproj, pl.detw, pl.n0, pl.n1, pl.m0, pl.m1);
+        let (mu0, mu1, gx, gy) = (pl.mu0, pl.mu1, pl.gx, pl.gy);
+        let csz = 2 * std::mem::size_of::<f32>();
+        let fsz = std::mem::size_of::<f32>();
+        let null = std::ptr::null_mut::<c_void>();
+        let per_ky = gy * gx * csz + (2 * n1) * (2 * n0) * csz + 2 * nproj * detw * fsz;
+        let dethc = (budget / per_ky.max(1)).clamp(1, kr);
+        let (wy, wx) = (2 * n1, 2 * n0);
+        let xs = DevBuf::new(nproj * dethc * detw * fsz)?;
+        let ys = DevBuf::new(nproj * dethc * detw * fsz)?;
+        let fdee2 = DevBuf::new(dethc * gy * gx * csz)?;
+        let win = DevBuf::new(dethc * wy * wx * csz)?;
+        let mut kk = 0;
+        while kk < kr {
+            check_cancel_drained(cancel)?;
+            let kc = dethc.min(kr - kk);
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_takexy2d(
+                        theta_dev.ptr,
+                        xs.ptr,
+                        ys.ptr,
+                        nproj as i64,
+                        kc as i32,
+                        detw as i32,
+                        pl.phi,
+                        (k0 + kk) as i32,
+                        pl.deth as i32,
+                        null,
+                    )
+                },
+                "lam_takexy2d",
+            )?;
+            // Zero only the kc grid; gather2d accumulates (atomicAdd) into it.
+            ck(
+                unsafe { ffi::tomoxide_cuda_memset_async(fdee2.ptr, 0, kc * gy * gx * csz, null) },
+                "lam_fdee2_zero",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_gather2d_adj(
+                        p22.ptr,
+                        xs.ptr,
+                        ys.ptr,
+                        fdee2.ptr,
+                        nproj as i64,
+                        kc as i32,
+                        detw as i32,
+                        n0 as i32,
+                        n1 as i32,
+                        m0 as i32,
+                        m1 as i32,
+                        mu0,
+                        mu1,
+                        kr as i32,
+                        kk as i32,
+                        null,
+                    )
+                },
+                "lam_gather2d_adj",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_wrap2d_adj(
+                        fdee2.ptr, kc as i32, n0 as i32, n1 as i32, m0 as i32, m1 as i32, null,
+                    )
+                },
+                "lam_wrap2d_adj",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_win2d_extract(
+                        fdee2.ptr, win.ptr, kc as i32, n0 as i32, n1 as i32, m0 as i32, m1 as i32,
+                        null,
+                    )
+                },
+                "lam_win2d_extract",
+            )?;
+            ck(
+                unsafe { ffi::tomoxide_fft_2d(win.ptr, wy, wx, kc, 1) },
+                "lam_usfft2d_ifft",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_win2d_scatter(
+                        fdee2.ptr, win.ptr, kc as i32, n0 as i32, n1 as i32, m0 as i32, m1 as i32,
+                        null,
+                    )
+                },
+                "lam_win2d_scatter",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_divker2d_adj(
+                        fdee2.ptr, p11.ptr, n1 as i32, kc as i32, n0 as i32, m0 as i32, m1 as i32,
+                        mu0, mu1, kr as i32, kk as i32, null,
+                    )
+                },
+                "lam_divker2d_adj",
+            )?;
+            kk += kc;
+        }
+        ck(unsafe { ffi::tomoxide_cuda_sync() }, "sync")
+    }
+
+    /// Stage 3 on the current device: usfft1d_adj of the `yr` y-frequency rows of
+    /// `p11` `[yr, deth, n0]`, chunked over them, into `p00` `[yr, rh, n0]` on the
+    /// host.
+    ///
+    /// Conveyor mirror of stage 1: chunk ci-1's finished f00 slab drains into
+    /// `p00` through a [`PinnedStage`] on a copy stream while chunk ci computes.
+    /// The drain returns before chunk ci+1, which reuses that slab, is queued.
+    /// Each chunk is a contiguous slab of p11, read in place at its offset.
+    fn lam_stage3_device(
+        pl: &LamPlan,
+        p11: &DevBuf,
+        yr: usize,
+        p00: &mut [f32],
+        budget: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<()> {
+        let (deth, n0, rh, m2, mu2, ng) = (pl.deth, pl.n0, pl.rh, pl.m2, pl.mu2, pl.ng);
+        let csz = 2 * std::mem::size_of::<f32>();
+        let fsz = std::mem::size_of::<f32>();
+        let null = std::ptr::null_mut::<c_void>();
+        // The stage-3 output slab is double-buffered for the copy conveyor.
+        let per_ty = ng * n0 * csz + n0 * (2 * rh) * csz + 2 * rh * n0 * fsz;
+        let n1c = (budget / per_ty.max(1)).clamp(1, yr);
+        let z = DevBuf::new(deth * fsz)?;
+        ck(
+            unsafe { ffi::tomoxide_lam_takez1d(z.ptr, deth as i32, pl.phi, null) },
+            "lam_takez1d",
+        )?;
+        let chunks = chunk_ranges(yr, n1c);
+        let fdee1 = DevBuf::new(ng * n1c * n0 * csz)?;
+        let lines = DevBuf::new(n1c * n0 * (2 * rh) * csz)?;
+        let f00 = [
+            DevBuf::new(n1c * rh * n0 * fsz)?,
+            DevBuf::new(n1c * rh * n0 * fsz)?,
+        ];
+        let stage = PinnedStage::new(n1c * rh * n0)?;
+        let cstream = Stream::new()?;
+        let ev_computed = [Event::new()?, Event::new()?];
+        // D2H chunk `c` into `p00` once computed; its f00 slab is free on return.
+        let mut drain = |c: usize| -> Result<()> {
+            let (y0, yc) = chunks[c];
+            cstream.wait_event(&ev_computed[c % 2])?;
+            let plane = rh * n0;
+            stage.download(
+                &mut p00[y0 * plane..][..yc * plane],
+                f00[c % 2].ptr,
+                &cstream,
+            )
+        };
+
+        for (ci, &(y0, yc)) in chunks.iter().enumerate() {
+            check_cancel_drained(cancel)?;
+            let slot = ci % 2;
+            let g_off = unsafe { (p11.ptr as *mut u8).add(y0 * deth * n0 * csz) as *mut c_void };
+            // Zero only the yc grid; gather1d accumulates (atomicAdd) into it.
+            ck(
+                unsafe { ffi::tomoxide_cuda_memset_async(fdee1.ptr, 0, ng * yc * n0 * csz, null) },
+                "lam_fdee1_zero",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_gather1d_adj(
+                        g_off,
+                        z.ptr,
+                        fdee1.ptr,
+                        yc as i32,
+                        deth as i32,
+                        n0 as i32,
+                        rh as i32,
+                        m2 as i32,
+                        mu2,
+                        null,
+                    )
+                },
+                "lam_gather1d_adj",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_wrap1d_adj(
+                        fdee1.ptr, n0 as i32, yc as i32, rh as i32, m2 as i32, null,
+                    )
+                },
+                "lam_wrap1d_adj",
+            )?;
+            let batch = (n0 * yc) as i64;
+            let len = 2 * rh;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_win1d_extract(
+                        fdee1.ptr, lines.ptr, batch, rh as i32, m2 as i32, null,
+                    )
+                },
+                "lam_win1d_extract",
+            )?;
+            ck(
+                unsafe { ffi::tomoxide_fft_1d(lines.ptr, len, batch as usize, 1) },
+                "lam_usfft1d_ifft",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_win1d_scatter(
+                        fdee1.ptr, lines.ptr, batch, rh as i32, m2 as i32, null,
+                    )
+                },
+                "lam_win1d_scatter",
+            )?;
+            ck(
+                unsafe {
+                    ffi::tomoxide_lam_divker1d_adj(
+                        fdee1.ptr,
+                        f00[slot].ptr,
+                        yc as i32,
+                        rh as i32,
+                        n0 as i32,
+                        m2 as i32,
+                        mu2,
+                        null,
+                    )
+                },
+                "lam_divker1d_adj",
+            )?;
+            // f00[slot] is ready for the copy stream.
+            ev_computed[slot].record_compute()?;
+            if ci >= 1 {
+                drain(ci - 1)?;
+            }
+        }
+        drain(chunks.len() - 1)?;
+        ck(unsafe { ffi::tomoxide_cuda_sync() }, "sync")
+    }
+
     /// Device-resident Fourier/USFFT laminography: the two large intermediate
     /// spectra `p22` (post-2-D-FFT projections) and `p11` (post-usfft2d) stay
     /// resident on the GPU across all three stages, so the only host↔device traffic
@@ -7978,464 +8499,143 @@ mod cuda_impl {
         cancel: Option<&CancelToken>,
         on_tile: &mut super::LaminoTileFn,
     ) -> Result<()> {
-        let LamFourierParams {
-            phi,
-            n,
-            rh,
-            center,
-            filter,
-        } = p;
-        let csz = 2 * std::mem::size_of::<f32>(); // bytes per complex
-        let fsz = std::mem::size_of::<f32>();
-        let null = std::ptr::null_mut::<c_void>();
-
-        let nproj = theta.len();
-        let detw = n;
-        let deth = proj.len() / (nproj * n);
-        if proj.len() != nproj * deth * detw {
-            return Err(Error::InvalidParam(
-                "lamino fourierrec: proj shape != [nproj, nz, n]".into(),
-            ));
-        }
-        let (n0, n1) = (detw, n);
-        let (m0, mu0) = lam_usfft_params(n0);
-        let (m1, mu1) = lam_usfft_params(n1);
-        let (m2, mu2) = lam_usfft_params(rh);
-        let gx = 2 * n0 + 2 * m0;
-        let gy = 2 * n1 + 2 * m1;
-        let ng = 2 * rh + 2 * m2;
-        let (filt, pad) = crate::recon::lamino::projection_filter(filter, detw)?;
-        let ne = filt.len();
-        let shift = detw as f32 / 2.0 - center; // rotation-center linear phase
-
+        let pl = LamPlan::new(proj, theta, p)?;
+        let (deth, n0, n1) = (pl.deth, pl.n0, pl.n1);
+        let csz = 2 * std::mem::size_of::<f32>();
         let theta_dev = DevBuf::from_host_f32(theta)?;
         // FBP filter weights (ramp × apodisation window), uploaded once and
         // reused across every theta-chunk's stage-1 ramp multiply.
-        let filt_dev = DevBuf::from_host_f32(&filt)?;
-        let wang = DevAngleWeights::upload(theta, Beam::Laminography { phi })?;
-
-        // Resident spectra (complex, interleaved f32 pairs). p00 is streamed to a
-        // pinned host buffer in stage 3. No memset: stage 1 fully overwrites p22 and
-        // stage 2 fully overwrites p11.
-        let p22 = DevBuf::new(nproj * deth * detw * csz)?; // [nproj, deth, detw]
+        let filt_dev = DevBuf::from_host_f32(&pl.filt)?;
+        let wang = DevAngleWeights::upload(theta, Beam::Laminography { phi: pl.phi })?;
+        // Resident spectra (complex, interleaved f32 pairs). No memset: stage 1
+        // fully overwrites p22 and stage 2 fully overwrites p11.
+        let p22 = DevBuf::new(pl.nproj * deth * pl.detw * csz)?; // [nproj, deth, detw]
         let p11 = DevBuf::new(n1 * deth * n0 * csz)?; // [n1, deth, n0]
-
-        // Chunk sizes are bounded by what is left after the resident spectra: only
-        // the transient USFFT grids and the input/output slabs compete for it. The
-        // stage-1 input and stage-3 output slabs are double-buffered for the copy
-        // conveyor, so their per-chunk cost counts two slabs (the doubled slab is
-        // inside the budget, so cuFFT plan scratch keeps the same untracked margin).
+                                                      // Chunk sizes are bounded by what is left after the resident spectra: only
+                                                      // the transient USFFT grids and the input/output slabs compete for it.
         let budget = (device_free_bytes() / 100 * 60).max(1);
-        let per_theta = 2 * deth * detw * fsz + deth * ne * csz;
-        let nthetac = (budget / per_theta.max(1)).clamp(1, nproj);
-        let per_ky = gy * gx * csz + (2 * n1) * (2 * n0) * csz + 2 * nproj * detw * fsz;
-        let dethc = (budget / per_ky.max(1)).clamp(1, deth);
-        let per_ty = ng * n0 * csz + n0 * (2 * rh) * csz + 2 * rh * n0 * fsz;
-        let n1c = (budget / per_ty.max(1)).clamp(1, n1);
-
-        // --- stage 1: ramp_filter_center + centered 2-D FFT, chunked over ntheta ---
-        // Conveyor: chunk ci+1's projections upload on a copy stream while chunk ci's
-        // ramp+FFT runs on the compute (per-thread) stream; CUDA events order the
-        // shared double buffer so a copy never overwrites a slab still being read.
-        // Uploads stage `proj` through a [`PinnedStage`].
-        // Each theta-chunk is a contiguous slab of p22, written in place (no download).
-        {
-            let chunks: Vec<(usize, usize)> = {
-                let (mut v, mut t0) = (Vec::new(), 0);
-                while t0 < nproj {
-                    let tc = nthetac.min(nproj - t0);
-                    v.push((t0, tc));
-                    t0 += tc;
-                }
-                v
-            };
-            let mut stage = PinnedStage::new(nthetac * deth * detw)?;
-            let dev_in = [
-                DevBuf::new(nthetac * deth * detw * fsz)?,
-                DevBuf::new(nthetac * deth * detw * fsz)?,
-            ];
-            let rbuf = DevBuf::new(nthetac * deth * ne * csz)?;
-            // Fused flat/dark + minus-log frames, uploaded once (broadcast over
-            // every theta-chunk). `Some(_)` ⟹ normalize each raw chunk in stage 1.
-            let fused = lam_upload_norm(norm, nproj, deth, detw)?;
-            let cstream = Stream::new()?;
-            let ev_uploaded = [Event::new()?, Event::new()?];
-            let ev_consumed = [Event::new()?, Event::new()?];
-
-            // H2D one theta-chunk into `dev_in[slot]` on the copy stream.
-            let mut h2d = |slot: usize, t0: usize, tc: usize| -> Result<()> {
-                let frame = deth * detw;
-                stage.upload(
-                    dev_in[slot].ptr,
-                    &proj[t0 * frame..][..tc * frame],
-                    &cstream,
-                )
-            };
-
-            // Prime: upload chunk 0.
-            let (t0, tc) = chunks[0];
-            h2d(0, t0, tc)?;
-            ev_uploaded[0].record_on(&cstream)?;
-
-            for (ci, &(t0, tc)) in chunks.iter().enumerate() {
-                check_cancel_drained(cancel)?;
-                let slot = ci % 2;
-                // Compute waits for this chunk's upload, then runs on the per-thread stream.
-                ev_uploaded[slot].wait_compute()?;
-                let din = &dev_in[slot];
-                let nlines = (tc * deth) as i64;
-                // Normalize the raw projection chunk in place before filtering.
-                if let Some(df) = &fused {
-                    lam_fuse_normalize(din.ptr, t0, tc, deth, detw, df.as_ref())?;
-                }
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_ramp_pad(
-                            din.ptr,
-                            rbuf.ptr,
-                            nlines,
-                            detw as i32,
-                            ne as i32,
-                            pad as i32,
-                            null,
-                        )
-                    },
-                    "lam_ramp_pad",
-                )?;
-                ck(
-                    unsafe { ffi::tomoxide_fft_1d(rbuf.ptr, ne, nlines as usize, 0) },
-                    "lam_ramp_fft",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_ramp_mul(
-                            rbuf.ptr,
-                            filt_dev.ptr as *const f32,
-                            wang.from(t0),
-                            deth as i32,
-                            nlines,
-                            ne as i32,
-                            shift,
-                            null,
-                        )
-                    },
-                    "lam_ramp_mul",
-                )?;
-                ck(
-                    unsafe { ffi::tomoxide_fft_1d(rbuf.ptr, ne, nlines as usize, 1) },
-                    "lam_ramp_ifft",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_ramp_crop(
-                            rbuf.ptr,
-                            din.ptr,
-                            nlines,
-                            detw as i32,
-                            ne as i32,
-                            pad as i32,
-                            null,
-                        )
-                    },
-                    "lam_ramp_crop",
-                )?;
-                // Offset pointer into resident p22 for this theta-chunk.
-                let p22_off =
-                    unsafe { (p22.ptr as *mut u8).add(t0 * deth * detw * csz) as *mut c_void };
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_fft2d_pre(
-                            din.ptr,
-                            p22_off,
-                            tc as i64,
-                            deth as i32,
-                            detw as i32,
-                            null,
-                        )
-                    },
-                    "lam_fft2d_pre",
-                )?;
-                // din is fully consumed; let the copy stream reuse this slot.
-                ev_consumed[slot].record_compute()?;
-                ck(
-                    unsafe { ffi::tomoxide_fft_2d(p22_off, deth, detw, tc, 0) },
-                    "lam_fft2d",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_fft2d_post(
-                            p22_off,
-                            tc as i64,
-                            deth as i32,
-                            detw as i32,
-                            null,
-                        )
-                    },
-                    "lam_fft2d_post",
-                )?;
-                // Prefetch the next chunk into the other slot while this one
-                // computes; queued after it, so the host-side staging overlaps it.
-                if ci + 1 < chunks.len() {
-                    let nslot = (ci + 1) % 2;
-                    let (nt0, ntc) = chunks[ci + 1];
-                    // Don't overwrite a slab whose compute has not consumed it yet.
-                    if ci + 1 >= 2 {
-                        cstream.wait_event(&ev_consumed[nslot])?;
-                    }
-                    h2d(nslot, nt0, ntc)?;
-                    ev_uploaded[nslot].record_on(&cstream)?;
-                }
-            }
-            ck(unsafe { ffi::tomoxide_cuda_sync() }, "sync")?;
-        }
-
-        // --- stage 2: usfft2d_adj, chunked over depth-frequency ky (deth) ---
-        // gather2d reads the resident p22 in place with (gdeth=deth, ky0=k0) and
-        // divker2d writes the resident p11 in place with (fdeth=deth, ky0=k0); no
-        // host gather/scatter copies. All buffers are allocated once (sized for the
-        // largest chunk) and reused, with an async zero of the accumulation grid per
-        // chunk — the per-chunk malloc/free was a source of the inter-chunk GPU stall.
-        {
-            let (wy, wx) = (2 * n1, 2 * n0);
-            let xs = DevBuf::new(nproj * dethc * detw * fsz)?;
-            let ys = DevBuf::new(nproj * dethc * detw * fsz)?;
-            let fdee2 = DevBuf::new(dethc * gy * gx * csz)?;
-            let win = DevBuf::new(dethc * wy * wx * csz)?;
-            let mut k0 = 0;
-            while k0 < deth {
-                check_cancel_drained(cancel)?;
-                let kc = dethc.min(deth - k0);
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_takexy2d(
-                            theta_dev.ptr,
-                            xs.ptr,
-                            ys.ptr,
-                            nproj as i64,
-                            kc as i32,
-                            detw as i32,
-                            phi,
-                            k0 as i32,
-                            deth as i32,
-                            null,
-                        )
-                    },
-                    "lam_takexy2d",
-                )?;
-                // Zero only the kc grid; gather2d accumulates (atomicAdd) into it.
-                ck(
-                    unsafe {
-                        ffi::tomoxide_cuda_memset_async(fdee2.ptr, 0, kc * gy * gx * csz, null)
-                    },
-                    "lam_fdee2_zero",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_gather2d_adj(
-                            p22.ptr,
-                            xs.ptr,
-                            ys.ptr,
-                            fdee2.ptr,
-                            nproj as i64,
-                            kc as i32,
-                            detw as i32,
-                            n0 as i32,
-                            n1 as i32,
-                            m0 as i32,
-                            m1 as i32,
-                            mu0,
-                            mu1,
-                            deth as i32, // p22 is the full [nproj, deth, detw] spectrum
-                            k0 as i32,
-                            null,
-                        )
-                    },
-                    "lam_gather2d_adj",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_wrap2d_adj(
-                            fdee2.ptr, kc as i32, n0 as i32, n1 as i32, m0 as i32, m1 as i32, null,
-                        )
-                    },
-                    "lam_wrap2d_adj",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_win2d_extract(
-                            fdee2.ptr, win.ptr, kc as i32, n0 as i32, n1 as i32, m0 as i32,
-                            m1 as i32, null,
-                        )
-                    },
-                    "lam_win2d_extract",
-                )?;
-                ck(
-                    unsafe { ffi::tomoxide_fft_2d(win.ptr, wy, wx, kc, 1) },
-                    "lam_usfft2d_ifft",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_win2d_scatter(
-                            fdee2.ptr, win.ptr, kc as i32, n0 as i32, n1 as i32, m0 as i32,
-                            m1 as i32, null,
-                        )
-                    },
-                    "lam_win2d_scatter",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_divker2d_adj(
-                            fdee2.ptr,
-                            p11.ptr,
-                            n1 as i32,
-                            kc as i32,
-                            n0 as i32,
-                            m0 as i32,
-                            m1 as i32,
-                            mu0,
-                            mu1,
-                            deth as i32,
-                            k0 as i32,
-                            null,
-                        )
-                    },
-                    "lam_divker2d_adj",
-                )?;
-                k0 += kc;
-            }
-            ck(unsafe { ffi::tomoxide_cuda_sync() }, "sync")?;
-        }
-
-        // --- stage 3: usfft1d_adj, chunked over y-frequency rows (n1) ---
-        // Conveyor mirror of stage 1: chunk ci-1's finished f00 slab drains into
-        // `p00` through a [`PinnedStage`] on a copy stream while chunk ci computes.
-        // The drain returns before chunk ci+1, which reuses that slab, is queued.
-        // Each n1-chunk is a contiguous slab of the resident p11, read in place at
-        // its offset (no upload).
-        let mut p00 = vec![0.0f32; n1 * rh * n0]; // [n1, rh, n0] real
-        {
-            let z = DevBuf::new(deth * fsz)?;
-            ck(
-                unsafe { ffi::tomoxide_lam_takez1d(z.ptr, deth as i32, phi, null) },
-                "lam_takez1d",
-            )?;
-            let chunks: Vec<(usize, usize)> = {
-                let (mut v, mut y0) = (Vec::new(), 0);
-                while y0 < n1 {
-                    let yc = n1c.min(n1 - y0);
-                    v.push((y0, yc));
-                    y0 += yc;
-                }
-                v
-            };
-            let fdee1 = DevBuf::new(ng * n1c * n0 * csz)?;
-            let lines = DevBuf::new(n1c * n0 * (2 * rh) * csz)?;
-            let f00 = [
-                DevBuf::new(n1c * rh * n0 * fsz)?,
-                DevBuf::new(n1c * rh * n0 * fsz)?,
-            ];
-            let stage = PinnedStage::new(n1c * rh * n0)?;
-            let cstream = Stream::new()?;
-            let ev_computed = [Event::new()?, Event::new()?];
-            // D2H chunk `c` into `p00` once computed; its f00 slab is free on return.
-            let mut drain = |c: usize| -> Result<()> {
-                let (y0, yc) = chunks[c];
-                cstream.wait_event(&ev_computed[c % 2])?;
-                let plane = rh * n0;
-                stage.download(
-                    &mut p00[y0 * plane..][..yc * plane],
-                    f00[c % 2].ptr,
-                    &cstream,
-                )
-            };
-
-            for (ci, &(y0, yc)) in chunks.iter().enumerate() {
-                check_cancel_drained(cancel)?;
-                let slot = ci % 2;
-                let g_off =
-                    unsafe { (p11.ptr as *mut u8).add(y0 * deth * n0 * csz) as *mut c_void };
-                // Zero only the yc grid; gather1d accumulates (atomicAdd) into it.
-                ck(
-                    unsafe {
-                        ffi::tomoxide_cuda_memset_async(fdee1.ptr, 0, ng * yc * n0 * csz, null)
-                    },
-                    "lam_fdee1_zero",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_gather1d_adj(
-                            g_off,
-                            z.ptr,
-                            fdee1.ptr,
-                            yc as i32,
-                            deth as i32,
-                            n0 as i32,
-                            rh as i32,
-                            m2 as i32,
-                            mu2,
-                            null,
-                        )
-                    },
-                    "lam_gather1d_adj",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_wrap1d_adj(
-                            fdee1.ptr, n0 as i32, yc as i32, rh as i32, m2 as i32, null,
-                        )
-                    },
-                    "lam_wrap1d_adj",
-                )?;
-                let batch = (n0 * yc) as i64;
-                let len = 2 * rh;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_win1d_extract(
-                            fdee1.ptr, lines.ptr, batch, rh as i32, m2 as i32, null,
-                        )
-                    },
-                    "lam_win1d_extract",
-                )?;
-                ck(
-                    unsafe { ffi::tomoxide_fft_1d(lines.ptr, len, batch as usize, 1) },
-                    "lam_usfft1d_ifft",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_win1d_scatter(
-                            fdee1.ptr, lines.ptr, batch, rh as i32, m2 as i32, null,
-                        )
-                    },
-                    "lam_win1d_scatter",
-                )?;
-                ck(
-                    unsafe {
-                        ffi::tomoxide_lam_divker1d_adj(
-                            fdee1.ptr,
-                            f00[slot].ptr,
-                            yc as i32,
-                            rh as i32,
-                            n0 as i32,
-                            m2 as i32,
-                            mu2,
-                            null,
-                        )
-                    },
-                    "lam_divker1d_adj",
-                )?;
-                // f00[slot] is ready for the copy stream.
-                ev_computed[slot].record_compute()?;
-                if ci >= 1 {
-                    drain(ci - 1)?;
-                }
-            }
-            drain(chunks.len() - 1)?;
-            ck(unsafe { ffi::tomoxide_cuda_sync() }, "sync")?;
-        }
-        drop(p11);
+        lam_stage1_device(
+            proj,
+            &pl,
+            &filt_dev,
+            &wang,
+            norm,
+            &p22,
+            (0, deth),
+            budget,
+            cancel,
+        )?;
+        lam_stage2_device(&pl, &theta_dev, (&p22, &p11), (0, deth), budget, cancel)?;
         drop(p22);
+        let mut p00 = vec![0.0f32; n1 * pl.rh * n0]; // [n1, rh, n0] real
+        lam_stage3_device(&pl, &p11, n1, &mut p00, budget, cancel)?;
+        drop(p11);
+        emit_p00_tiles(
+            &p00,
+            (n1, pl.rh, n0),
+            LAM_FOURIER_TILE_BYTES,
+            cancel,
+            on_tile,
+        )
+    }
 
-        emit_p00_tiles(&p00, (n1, rh, n), LAM_FOURIER_TILE_BYTES, cancel, on_tile)
+    /// [`analytic_lamino_fourierrec_device`] over the devices of `ky` and `ys`.
+    /// Each device of `ky` runs stage 1 on every projection but keeps, and runs
+    /// stage 2 on, only its part of the depth-frequency rows, whose `p11` rows
+    /// come back to the host; each device of `ys` then gathers its part of the
+    /// y-frequency rows from every one of them and runs stage 3 on it. Stage 1
+    /// is repeated rather than its spectra exchanged: it is the cheapest stage,
+    /// and these devices cannot copy to each other directly.
+    ///
+    /// The volume equals one device's to the f32 gridding floor, not bitwise:
+    /// stages 2 and 3 grid with atomicAdd, which sums in a different order on
+    /// every run, on one device as on several.
+    #[allow(clippy::too_many_arguments)]
+    fn analytic_lamino_fourierrec_split(
+        proj: &[f32],
+        theta: &[f32],
+        p: LamFourierParams,
+        norm: Option<&super::LamNorm>,
+        cancel: Option<&CancelToken>,
+        on_tile: &mut super::LaminoTileFn,
+        (ky, ys): (&[super::DevicePart], &[super::DevicePart]),
+    ) -> Result<()> {
+        let pl = LamPlan::new(proj, theta, p)?;
+        let (deth, n0, n1) = (pl.deth, pl.n0, pl.n1);
+        let csz = 2 * std::mem::size_of::<f32>();
+        // Each part's p11 rows `[n1, q.len, n0]`, complex.
+        let shares = super::on_parts(ky, |q| {
+            let theta_dev = DevBuf::from_host_f32(theta)?;
+            let filt_dev = DevBuf::from_host_f32(&pl.filt)?;
+            let wang = DevAngleWeights::upload(theta, Beam::Laminography { phi: pl.phi })?;
+            let p22 = DevBuf::new(pl.nproj * q.len * pl.detw * csz)?;
+            let p11 = DevBuf::new(n1 * q.len * n0 * csz)?;
+            let budget = (device_free_bytes() / 100 * 60).max(1);
+            let rows = (q.start, q.len);
+            lam_stage1_device(
+                proj, &pl, &filt_dev, &wang, norm, &p22, rows, budget, cancel,
+            )?;
+            lam_stage2_device(&pl, &theta_dev, (&p22, &p11), rows, budget, cancel)?;
+            drop(p22);
+            let mut share = vec![0.0f32; n1 * q.len * n0 * 2];
+            PinnedStage::new(share.len())?.download(&mut share, p11.ptr, &Stream::new()?)?;
+            Ok(share)
+        })?;
+        let mut p00 = vec![0.0f32; n1 * pl.rh * n0]; // [n1, rh, n0] real
+        let mut rest = &mut p00[..];
+        let mut slabs = Vec::with_capacity(ys.len());
+        for q in ys {
+            let (slab, tail) = std::mem::take(&mut rest).split_at_mut(q.len * pl.rh * n0);
+            slabs.push(Mutex::new(slab));
+            rest = tail;
+        }
+        let widest = ky.iter().map(|k| k.len).max().unwrap_or(0);
+        super::on_parts(ys, |q| {
+            let slab = DevBuf::new(q.len * deth * n0 * csz)?; // [q.len, deth, n0]
+            let part = DevBuf::new(q.len * widest * n0 * csz)?;
+            let mut stage = PinnedStage::new(q.len * widest * n0 * 2)?;
+            let stream = Stream::new()?;
+            for (k, share) in ky.iter().zip(&shares) {
+                let row = k.len * n0 * csz;
+                let floats = row / std::mem::size_of::<f32>();
+                stage.upload(
+                    part.ptr,
+                    &share[q.start * floats..(q.start + q.len) * floats],
+                    &stream,
+                )?;
+                ck(
+                    unsafe {
+                        ffi::tomoxide_cuda_memcpy2d_d2d_async(
+                            (slab.ptr as *mut u8).add(k.start * n0 * csz) as *mut c_void,
+                            deth * n0 * csz,
+                            part.ptr,
+                            row,
+                            row,
+                            q.len,
+                            stream.ptr,
+                        )
+                    },
+                    "lam_gather_rows",
+                )?;
+                // `part` is refilled for the next share.
+                stream.sync()?;
+            }
+            drop(part);
+            let budget = (device_free_bytes() / 100 * 60).max(1);
+            let i = ys.iter().position(|y| y.start == q.start).unwrap_or(0);
+            let mut out = slabs[i]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lam_stage3_device(&pl, &slab, q.len, &mut out, budget, cancel)
+        })?;
+        drop(slabs);
+        emit_p00_tiles(
+            &p00,
+            (n1, pl.rh, n0),
+            LAM_FOURIER_TILE_BYTES,
+            cancel,
+            on_tile,
+        )
     }
 
     /// [`check_cancel`] inside a loop that leaves copies and kernels in flight
@@ -8448,19 +8648,23 @@ mod cuda_impl {
         check_cancel(cancel)
     }
 
-    /// Fourier/USFFT laminography dispatcher: prefers the device-resident path
+    /// Fourier/USFFT laminography dispatcher. Split by the device rule over the
+    /// depth-frequency rows, it runs on several devices
+    /// ([`analytic_lamino_fourierrec_split`]) when each one's share of the two
+    /// resident spectra (`p22`+`p11`) fits in ~80 % of its free VRAM. Otherwise
+    /// it prefers the device-resident path on the first device
     /// ([`analytic_lamino_fourierrec_device`]) — spectra stay on the GPU, GPU
-    /// utilization stays high — whenever the two resident spectra (`p22`+`p11`)
-    /// fit in ~80 % of free VRAM (leaving ≥20 % for the transient USFFT grids and
-    /// cuFFT plan scratch). Otherwise it falls back to the host-resident streaming
-    /// path ([`analytic_lamino_fourierrec_host`]), which bounds peak VRAM to a
+    /// utilization stays high — whenever the whole spectra fit there (leaving
+    /// ≥20 % for the transient USFFT grids and cuFFT plan scratch), and else
+    /// falls back to the host-resident streaming path
+    /// ([`analytic_lamino_fourierrec_host`]), which bounds peak VRAM to a
     /// fraction of one grid at the cost of full-volume PCIe shuttling.
     ///
     /// Setting `TOMOXIDE_LAM_FOURIERREC_HOST=1` forces the host-resident path
     /// regardless of the fit test — an escape hatch for a shared card where the
     /// device path's ~95 % VRAM peak would collide with another process.
     ///
-    /// Either path hands the `[rh, n, n]` volume to `on_tile` as ascending
+    /// Every path hands the `[rh, n, n]` volume to `on_tile` as ascending
     /// z-tiles, and only once all three stages are done: no stage is separable
     /// over the output rows, so the whole output is first held as `p00`.
     fn analytic_lamino_fourierrec(
@@ -8476,19 +8680,57 @@ mod cuda_impl {
         let nproj = theta.len();
         let detw = n;
         let deth = proj.len() / (nproj * n).max(1);
-        // p22 [nproj, deth, detw] + p11 [n1=n, deth, n0=detw], both complex.
-        let base = nproj
-            .saturating_mul(deth)
-            .saturating_mul(detw)
-            .saturating_mul(csz)
-            .saturating_add(
-                n.saturating_mul(deth)
-                    .saturating_mul(detw)
-                    .saturating_mul(csz),
-            );
-        let free = device_free_bytes();
+        // p22 [nproj, rows, detw] + p11 [n1=n, rows, n0=detw], both complex, for
+        // `rows` of the deth depth-frequency rows.
+        let fits = |rows: usize, free: usize| {
+            nproj
+                .saturating_mul(rows)
+                .saturating_mul(detw)
+                .saturating_mul(csz)
+                .saturating_add(
+                    n.saturating_mul(rows)
+                        .saturating_mul(detw)
+                        .saturating_mul(csz),
+                )
+                .saturating_mul(5)
+                <= free.saturating_mul(4)
+        };
         let force_host = std::env::var_os("TOMOXIDE_LAM_FOURIERREC_HOST").is_some_and(|v| v == "1");
-        if !force_host && base.saturating_mul(5) <= free.saturating_mul(4) {
+        let ky = super::device_parts(
+            deth,
+            1,
+            p.rh * n * n * nproj,
+            super::MIN_LAMINO_FOURIER_PART_WORK,
+        );
+        if !force_host && ky.len() > 1 {
+            let rows = ky.iter().map(|q| q.len).max().unwrap_or(deth);
+            let mut free = usize::MAX;
+            for q in &ky {
+                ck(
+                    unsafe { ffi::tomoxide_cuda_set_device(q.dev) },
+                    "set_device",
+                )?;
+                free = free.min(device_free_bytes());
+            }
+            ck(
+                unsafe { ffi::tomoxide_cuda_set_device(ky[0].dev) },
+                "set_device",
+            )?;
+            if fits(rows, free) {
+                let devices: Vec<i32> = ky.iter().map(|q| q.dev).collect();
+                let ys = super::split_parts(&devices, n, 1, usize::MAX, 1);
+                return analytic_lamino_fourierrec_split(
+                    proj,
+                    theta,
+                    p,
+                    norm,
+                    cancel,
+                    on_tile,
+                    (&ky, &ys),
+                );
+            }
+        }
+        if !force_host && fits(deth, device_free_bytes()) {
             analytic_lamino_fourierrec_device(proj, theta, p, norm, cancel, on_tile)
         } else {
             analytic_lamino_fourierrec_host(proj, theta, p, norm, cancel, on_tile)
