@@ -3795,14 +3795,22 @@ mod cuda_impl {
         }
     }
 
-    /// See [`super::LaminoBandFocus`].
+    /// See [`super::LaminoBandFocus`]: its band's slices, split over devices
+    /// by the device rule, one [`BandPart`] each.
     pub(super) struct LaminoBandFocus {
+        parts: Vec<(super::DevicePart, Mutex<BandPart>)>,
+    }
+
+    /// The slices `z0 .. z0 + nb` of a [`LaminoBandFocus`] band of `mean_of`
+    /// slices, on device `dev`.
+    struct BandPart {
         dev: i32,
         nproj: usize,
         rows: usize,
         n: usize,
         z0: usize,
         nb: usize,
+        mean_of: usize,
         depth: usize,
         phi: f32,
         filter: Vec<f32>,
@@ -3889,7 +3897,7 @@ mod cuda_impl {
 
     // Device memory and handles of the runtime's primary context, valid on any
     // host thread; every evaluation selects its device and takes `&mut self`.
-    unsafe impl Send for LaminoBandFocus {}
+    unsafe impl Send for BandPart {}
 
     impl LaminoBandFocus {
         pub(super) fn new(
@@ -3921,6 +3929,87 @@ mod cuda_impl {
                 )));
             }
             let nb = z1 - z0 + 1;
+            let parts = super::device_parts(nb, 1, nb * n * n * nproj, super::MIN_PART_WORK);
+            let made = super::on_parts(&parts, |p| {
+                BandPart::new(
+                    proj,
+                    theta,
+                    filter,
+                    tilt_deg,
+                    (z0 + p.start, p.len, nb),
+                    depth,
+                    frames,
+                )
+            })?;
+            Ok(LaminoBandFocus {
+                parts: parts
+                    .into_iter()
+                    .zip(made.into_iter().map(Mutex::new))
+                    .collect(),
+            })
+        }
+
+        /// `f` on every part at once, each on its device; results in part order.
+        fn each<T: Send>(&self, f: impl Fn(&mut BandPart) -> Result<T> + Sync) -> Result<Vec<T>> {
+            let parts: Vec<super::DevicePart> = self.parts.iter().map(|(p, _)| *p).collect();
+            super::on_parts(&parts, |p| {
+                let (_, part) = self
+                    .parts
+                    .iter()
+                    .find(|(q, _)| q.start == p.start)
+                    .expect("a part of this band");
+                f(&mut part
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner))
+            })
+        }
+
+        pub(super) fn profile(&mut self, dy: &[f32], dx: &[f32], center: f32) -> Result<Vec<f64>> {
+            Ok(self.each(|b| b.profile(dy, dx, center))?.concat())
+        }
+
+        pub(super) fn band(&mut self, dy: &[f32], dx: &[f32], center: f32) -> Result<Array3<f32>> {
+            let parts = self.each(|b| b.band(dy, dx, center))?;
+            let views: Vec<_> = parts.iter().map(Array3::view).collect();
+            ndarray::concatenate(Axis(0), &views)
+                .map_err(|e| Error::InvalidParam(format!("cuda band focus shape: {e}")))
+        }
+
+        /// The parts' gradients summed in part order, so a given split always
+        /// adds them up the same way.
+        pub(super) fn gradient(
+            &mut self,
+            dy: &[f32],
+            dx: &[f32],
+            center: f32,
+        ) -> Result<super::BandFocusGradient> {
+            let mut parts = self.each(|b| b.gradient(dy, dx, center))?.into_iter();
+            let mut sum = parts
+                .next()
+                .ok_or_else(|| Error::Backend("band focus has no parts".into()))?;
+            for g in parts {
+                sum.profile.extend(g.profile);
+                sum.shift += &g.shift;
+                sum.center += g.center;
+            }
+            Ok(sum)
+        }
+    }
+
+    impl BandPart {
+        /// Slices `z0 .. z0 + nb` of a band of `mean_of` slices of the `depth`
+        /// slices deep reconstruction, on the current thread's device; the
+        /// arguments [`LaminoBandFocus::new`] checked.
+        fn new(
+            proj: ArrayView3<'_, f32>,
+            theta: &[f32],
+            filter: FilterName,
+            tilt_deg: Option<f32>,
+            (z0, nb, mean_of): (usize, usize, usize),
+            depth: usize,
+            frames: BandFrames,
+        ) -> Result<Self> {
+            let (nproj, rows, n) = proj.dim();
             if nb * n * n > I32_INDEX_LIMIT {
                 return Err(Error::InvalidParam(format!(
                     "band focus: a {nb}x{n}x{n} band exceeds the kernels' int indexing"
@@ -4091,6 +4180,7 @@ mod cuda_impl {
                 n,
                 z0,
                 nb,
+                mean_of,
                 depth,
                 phi: tilt_deg.map_or(std::f32::consts::FRAC_PI_2, lamino_phi),
                 filter,
@@ -4125,12 +4215,12 @@ mod cuda_impl {
             })
         }
 
-        pub(super) fn profile(&mut self, dy: &[f32], dx: &[f32], center: f32) -> Result<Vec<f64>> {
+        fn profile(&mut self, dy: &[f32], dx: &[f32], center: f32) -> Result<Vec<f64>> {
             self.reconstruct(dy, dx, center)?;
             self.focus()
         }
 
-        pub(super) fn band(&mut self, dy: &[f32], dx: &[f32], center: f32) -> Result<Array3<f32>> {
+        fn band(&mut self, dy: &[f32], dx: &[f32], center: f32) -> Result<Array3<f32>> {
             self.reconstruct(dy, dx, center)?;
             ck(unsafe { ffi::tomoxide_cuda_sync() }, "sync")?;
             let mut host = vec![0.0f32; self.nb * self.n * self.n];
@@ -4139,7 +4229,7 @@ mod cuda_impl {
                 .map_err(|e| Error::InvalidParam(format!("cuda band focus shape: {e}")))
         }
 
-        pub(super) fn gradient(
+        fn gradient(
             &mut self,
             dy: &[f32],
             dx: &[f32],
@@ -4148,8 +4238,8 @@ mod cuda_impl {
             self.reconstruct(dy, dx, center)?;
             let sums = self.sums()?;
             let profile = self.profile_of(&sums);
-            // The score is the profile's mean.
-            let k = 1.0 / self.nb as f64;
+            // The score is the whole band's profile's mean.
+            let k = 1.0 / self.mean_of as f64;
             let coef: Vec<f32> = sums
                 .iter()
                 .flat_map(|&[s2, s1]| {

@@ -3,7 +3,7 @@
 //! skips with fewer than two devices.
 
 use super::*;
-use crate::{Algorithm, Angles, Beam, Center, Geometry, Layout, ReconParams, Tomo};
+use crate::{Algorithm, Angles, Beam, Center, FilterName, Geometry, Layout, ReconParams, Tomo};
 use ndarray::Array3;
 
 fn two_devices() -> bool {
@@ -179,6 +179,78 @@ fn lamino_linerec_over_two_devices_matches_one_bitwise() {
     let one = lamino("0", &proj, &geom, Algorithm::Linerec);
     let two = lamino("0,1", &proj, &geom, Algorithm::Linerec);
     assert!(bitwise(&one, &two));
+}
+
+// A band focus split over two devices. Each slice back-projects the angles in
+// chunks as long as its device's free memory allows, so one device's own
+// profile and gradient already move with its free memory: up to 6e-8 of a
+// slice's focus and 2e-5 of the gradient's peak, measured at 512² and 800²
+// with 1200 to 3600 angles. 1e-6 and 1e-4 leave room over that. The parts'
+// gradients are summed in part order.
+#[test]
+fn band_focus_over_two_devices_matches_one() {
+    if !two_devices() {
+        return;
+    }
+    let (nproj, rows, n, nb) = (720, 128, 128, 50);
+    let depth = lamino_recon_height(rows, 20.0);
+    let z0 = (depth - nb) / 2;
+    assert_eq!(
+        on("0,1", || device_parts(
+            nb,
+            1,
+            nb * n * n * nproj,
+            MIN_PART_WORK
+        ))
+        .len(),
+        2
+    );
+    let proj = frames(nproj, rows, n);
+    let theta: Vec<f32> = (0..nproj)
+        .map(|p| p as f32 * std::f32::consts::TAU / nproj as f32)
+        .collect();
+    let dy: Vec<f32> = (0..nproj).map(|p| 0.3 * (p as f32 * 0.01).sin()).collect();
+    let dx: Vec<f32> = (0..nproj).map(|p| 0.4 * (p as f32 * 0.013).cos()).collect();
+    let center = n as f32 / 2.0 + 0.3;
+    let score = |devices: &str| {
+        on(devices, || {
+            let mut bf = LaminoBandFocus::new(
+                proj.view(),
+                &theta,
+                FilterName::Parzen,
+                Some(20.0),
+                (z0, z0 + nb - 1),
+                BandFrames::Device,
+            )
+            .unwrap();
+            let band = bf.band(&dy, &dx, center).unwrap();
+            (bf.gradient(&dy, &dx, center).unwrap(), band)
+        })
+    };
+    let ((g1, b1), (g2, b2)) = (score("0"), score("0,1"));
+    assert_eq!((g2.profile.len(), b2.dim()), (nb, (nb, n, n)));
+    for (z, (a, b)) in g1.profile.iter().zip(&g2.profile).enumerate() {
+        assert!(
+            ((a - b) / a).abs() <= 1e-6,
+            "slice {z}: focus {a} against {b}"
+        );
+    }
+    let peak = g1.shift.iter().fold(0f64, |m, v| m.max(v.abs()));
+    let d = g1
+        .shift
+        .iter()
+        .zip(&g2.shift)
+        .fold(0f64, |m, (a, b)| m.max((a - b).abs()));
+    assert!(
+        d <= 1e-4 * peak,
+        "shift gradient: max |Δ| {d:e} of {peak:e}"
+    );
+    assert!(((g1.center - g2.center) / g1.center).abs() <= 1e-5);
+    let (b1, b2) = (
+        b1.into_raw_vec_and_offset().0,
+        b2.into_raw_vec_and_offset().0,
+    );
+    assert!(max_rel(&b1, &b2) <= 1e-6);
 }
 
 // A part runs with its device as the only one selected, so nothing it calls
