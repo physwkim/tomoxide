@@ -36,8 +36,55 @@ fn frames(nproj: usize, rows: usize, n: usize) -> Array3<f32> {
     })
 }
 
+/// `max |a − b| / max |a|`.
+fn max_rel(a: &[f32], b: &[f32]) -> f32 {
+    let peak = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+    a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / peak
+}
+
 fn bitwise(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+// Slices split over two devices. fbp's filter
+// batches the part's rows, and cuFFT rounds by batch size: the f32 FFT floor.
+// fourierrec packs slice s with s + nz/2 of whatever it reconstructs at once,
+// and a slice's rounding follows its partner's: one device reconstructing this
+// stack in two halves, as it does when memory makes it tile, differs from the
+// whole by 1.04e-5 of the peak, the same as the split (two whole runs differ
+// by 2.2e-7, the atomicAdd gridding).
+#[test]
+fn slices_split_over_two_devices_match_one() {
+    if !two_devices() {
+        return;
+    }
+    let (nproj, nz, n) = (360, 32, 256);
+    let work = nz * n * n * nproj;
+    assert_eq!(
+        on("0,1", || device_parts(nz, 1, work, MIN_PART_WORK)).len(),
+        2
+    );
+    let sino = Tomo::new(frames(nproj, nz, n), Layout::Projection).to_layout(Layout::Sinogram);
+    let sino = Tomo::new(sino.array.as_standard_layout().to_owned(), Layout::Sinogram);
+    let theta = (0..nproj)
+        .map(|p| p as f32 * std::f32::consts::PI / nproj as f32)
+        .collect();
+    let geom = Geometry::parallel(Angles(theta), n, nz, 1.0);
+    let params = ReconParams::default();
+    let recon = |devices: &str, algorithm: Algorithm| {
+        on(devices, || {
+            crate::recon::recon(&sino, &geom, algorithm, &params, &CudaBackend)
+                .unwrap()
+                .array
+                .into_raw_vec_and_offset()
+                .0
+        })
+    };
+    for (algorithm, tol) in [(Algorithm::Fbp, 2e-6), (Algorithm::Fourierrec, 2e-5)] {
+        let (one, two) = (recon("0", algorithm), recon("0,1", algorithm));
+        let d = max_rel(&one, &two);
+        assert!(d <= tol, "{algorithm:?}: max |Δ| {d:e} of the peak");
+    }
 }
 
 fn lamino_geom(nproj: usize, rows: usize, n: usize) -> Geometry {

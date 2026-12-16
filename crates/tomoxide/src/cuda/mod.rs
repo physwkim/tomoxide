@@ -9017,46 +9017,54 @@ mod cuda_impl {
                 ));
             }
 
-            let vol = match algorithm {
-                Algorithm::Fbp | Algorithm::Linerec => {
-                    // Each slice is reconstructed from its own sinogram rows alone,
-                    // so the z-stack splits into one contiguous part per device. The
-                    // cuFFT filter batch is the part's and cuFFT picks its algorithm
-                    // by batch size, so a split volume differs from one device's at
-                    // the f32 FFT floor (~1e-7 relative).
-                    let parts =
-                        super::device_parts(nz, 1, nz * n * n * nproj, super::MIN_PART_WORK);
-                    let w: &[f32] = &w;
-                    super::concat_parts(super::on_parts(&parts, |p| {
-                        let (a, len) = (p.start, p.len);
-                        analytic_fbp_stream(
-                            &raw[a * nproj * ncols..(a + len) * nproj * ncols],
-                            &w[a * nfreq2..(a + len) * nfreq2],
-                            theta,
-                            len,
-                            nproj,
-                            ncols,
-                            n,
-                            pad,
-                            pad_side,
-                        )
-                    })?)
-                }
-                Algorithm::Fourierrec => {
-                    // nz is even here by the pad above.
-                    let devices = selected_devices();
-                    ck(
-                        unsafe { ffi::tomoxide_cuda_set_device(*devices.first().unwrap_or(&0)) },
-                        "set_device",
-                    )?;
-                    analytic_fourierrec_stream(raw, &w, theta, nz, nproj, ncols, n, pad, pad_side)?
-                }
+            // Each slice is reconstructed from its own sinogram rows alone, so the
+            // z-stack splits into one contiguous part per device. The cuFFT filter
+            // batch is the part's and cuFFT picks its algorithm by batch size, so a
+            // split volume differs from one device's at the f32 FFT floor: ~1e-7
+            // relative for fbp, ~1e-6 for fourierrec, which also pairs slices
+            // within its part.
+            type SliceStream = fn(
+                &[f32],
+                &[f32],
+                &[f32],
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+                usize,
+            ) -> Result<Vec<f32>>;
+            let stream: SliceStream = match algorithm {
+                Algorithm::Fbp | Algorithm::Linerec => analytic_fbp_stream,
+                // nz is even here by the pad above, and so is every part.
+                Algorithm::Fourierrec => analytic_fourierrec_stream,
                 other => {
                     return Err(Error::InvalidParam(format!(
                         "cuda analytic reconstruct: unsupported algorithm {other:?}"
                     )))
                 }
             };
+            let granule = if algorithm == Algorithm::Fourierrec {
+                2
+            } else {
+                1
+            };
+            let parts = super::device_parts(nz, granule, nz * n * n * nproj, super::MIN_PART_WORK);
+            let w: &[f32] = &w;
+            let vol = super::concat_parts(super::on_parts(&parts, |p| {
+                let (a, len) = (p.start, p.len);
+                stream(
+                    &raw[a * nproj * ncols..(a + len) * nproj * ncols],
+                    &w[a * nfreq2..(a + len) * nfreq2],
+                    theta,
+                    len,
+                    nproj,
+                    ncols,
+                    n,
+                    pad,
+                    pad_side,
+                )
+            })?);
 
             let mut vol = vol;
             vol.truncate(nz_out * n * n);
