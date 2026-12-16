@@ -173,19 +173,35 @@ pub(crate) fn device_parts(
 /// Run `f` on every part at once, each on its part's device: the first part
 /// on the calling thread, the others on threads of their own. While it runs,
 /// [`selected_devices`] is that device alone, so nothing it calls splits
-/// again. The results come back in part order, or the first part's error.
+/// again. The first part to fail cancels `stop`, which the others should
+/// check. The results come back in part order, or the first part's error
+/// that is not the cancellation it caused.
 pub(crate) fn on_parts<T: Send>(
     parts: &[DevicePart],
+    stop: &crate::pipeline::CancelToken,
     f: impl Fn(DevicePart) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
+    let run = |p: DevicePart| {
+        let r = f(p);
+        if r.is_err() {
+            stop.cancel();
+        }
+        r
+    };
     #[cfg(not(feature = "cuda"))]
-    {
-        parts.iter().map(|&p| f(p)).collect()
-    }
+    let results: Vec<Result<T>> = parts.iter().map(|&p| run(p)).collect();
     #[cfg(feature = "cuda")]
-    {
-        cuda_impl::on_parts(parts, f)
+    let results = cuda_impl::on_parts(parts, run);
+    let mut out = Vec::with_capacity(results.len());
+    let mut cancelled = None;
+    for r in results {
+        match r {
+            Ok(v) => out.push(v),
+            Err(crate::error::Error::Cancelled) => cancelled = Some(crate::error::Error::Cancelled),
+            Err(e) => return Err(e),
+        }
     }
+    cancelled.map_or(Ok(out), Err)
 }
 
 /// `parts`' outputs laid end to end, without a copy when there is one.
@@ -3930,7 +3946,7 @@ mod cuda_impl {
             }
             let nb = z1 - z0 + 1;
             let parts = super::device_parts(nb, 1, nb * n * n * nproj, super::MIN_PART_WORK);
-            let made = super::on_parts(&parts, |p| {
+            let made = super::on_parts(&parts, &CancelToken::new(), |p| {
                 BandPart::new(
                     proj,
                     theta,
@@ -3952,7 +3968,7 @@ mod cuda_impl {
         /// `f` on every part at once, each on its device; results in part order.
         fn each<T: Send>(&self, f: impl Fn(&mut BandPart) -> Result<T> + Sync) -> Result<Vec<T>> {
             let parts: Vec<super::DevicePart> = self.parts.iter().map(|(p, _)| *p).collect();
-            super::on_parts(&parts, |p| {
+            super::on_parts(&parts, &CancelToken::new(), |p| {
                 let (_, part) = self
                     .parts
                     .iter()
@@ -8653,8 +8669,11 @@ mod cuda_impl {
         let pl = LamPlan::new(proj, theta, p)?;
         let (deth, n0, n1) = (pl.deth, pl.n0, pl.n1);
         let csz = 2 * std::mem::size_of::<f32>();
+        // A part that fails stops the others at their next chunk.
+        let stop = cancel.map_or_else(CancelToken::new, CancelToken::child);
+        let cancel = Some(&stop);
         // Each part's p11 rows `[n1, q.len, n0]`, complex.
-        let shares = super::on_parts(ky, |q| {
+        let shares = super::on_parts(ky, &stop, |q| {
             let theta_dev = DevBuf::from_host_f32(theta)?;
             let filt_dev = DevBuf::from_host_f32(&pl.filt)?;
             let wang = DevAngleWeights::upload(theta, Beam::Laminography { phi: pl.phi })?;
@@ -8680,7 +8699,7 @@ mod cuda_impl {
             rest = tail;
         }
         let widest = ky.iter().map(|k| k.len).max().unwrap_or(0);
-        super::on_parts(ys, |q| {
+        super::on_parts(ys, &stop, |q| {
             let slab = DevBuf::new(q.len * deth * n0 * csz)?; // [q.len, deth, n0]
             let part = DevBuf::new(q.len * widest * n0 * csz)?;
             let mut stage = PinnedStage::new(q.len * widest * n0 * 2)?;
@@ -9092,7 +9111,7 @@ mod cuda_impl {
         for (r0, rlen) in even_z_chunks(rh, rh.div_ceil(round).max(1)) {
             check_cancel(cancel)?;
             let parts = super::device_parts(rlen, 1, rlen * n * n * nproj, super::MIN_PART_WORK);
-            let tiles = super::on_parts(&parts, |p| {
+            let tiles = super::on_parts(&parts, &CancelToken::new(), |p| {
                 lamino_backproject_shard(
                     host_gf,
                     angle_chunks,
@@ -9242,7 +9261,7 @@ mod cuda_impl {
                 // filter batch) but is internally deterministic.
                 let parts = super::device_parts(rh, 1, rh * n * n * nproj, super::MIN_PART_WORK);
                 if parts.len() == 1 {
-                    let vol = super::on_parts(&parts, |_| {
+                    let vol = super::on_parts(&parts, &CancelToken::new(), |_| {
                         analytic_lamino_stream(
                             raw, &w, theta, nz, nproj, ncols, n, pad, pad_side, phi, rh,
                         )
@@ -9265,7 +9284,7 @@ mod cuda_impl {
                     device_free_bytes(),
                     None,
                 )?;
-                let vol = super::on_parts(&parts, |p| {
+                let vol = super::on_parts(&parts, &CancelToken::new(), |p| {
                     lamino_backproject_shard(
                         &host_gf,
                         &angle_chunks,
@@ -9383,7 +9402,7 @@ mod cuda_impl {
             };
             let parts = super::device_parts(nz, granule, nz * n * n * nproj, super::MIN_PART_WORK);
             let w: &[f32] = &w;
-            let vol = super::concat_parts(super::on_parts(&parts, |p| {
+            let vol = super::concat_parts(super::on_parts(&parts, &CancelToken::new(), |p| {
                 let (a, len) = (p.start, p.len);
                 stream(
                     &raw[a * nproj * ncols..(a + len) * nproj * ncols],
@@ -9619,20 +9638,20 @@ mod cuda_impl {
         }
     }
 
-    /// See [`super::on_parts`].
+    /// [`super::on_parts`]' runs, each part's result in part order.
     pub(super) fn on_parts<T: Send>(
         parts: &[super::DevicePart],
         f: impl Fn(super::DevicePart) -> Result<T> + Sync,
-    ) -> Result<Vec<T>> {
+    ) -> Vec<Result<T>> {
         let run = |p: super::DevicePart| -> Result<T> {
             let _pin = Pin::new(p.dev)?;
             f(p)
         };
         let Some((&first, rest)) = parts.split_first() else {
-            return Ok(Vec::new());
+            return Vec::new();
         };
         if rest.is_empty() {
-            return Ok(vec![run(first)?]);
+            return vec![run(first)];
         }
         std::thread::scope(|s| {
             let others: Vec<_> = rest
@@ -9652,7 +9671,7 @@ mod cuda_impl {
                 h.join()
                     .unwrap_or_else(|_| Err(Error::Backend("cuda device worker panicked".into())))
             }));
-            out.into_iter().collect()
+            out
         })
     }
 
@@ -10600,7 +10619,7 @@ mod cuda_impl {
             let host = LpRecHost::new(n, nproj)?;
             // Slices are independent: one contiguous part of them per device.
             let parts = super::device_parts(nz, 1, nz * n * n * nproj, super::MIN_PART_WORK);
-            let vol = super::on_parts(&parts, |p| {
+            let vol = super::on_parts(&parts, &CancelToken::new(), |p| {
                 let lp = LpRecDev::upload(&host)?;
                 let (nrho, ntheta) = (lp.nrho, lp.ntheta);
                 // z-tile so the [tile, nrho, ntheta] complex work buffer (plus the g

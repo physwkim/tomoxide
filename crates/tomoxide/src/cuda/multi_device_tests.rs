@@ -272,14 +272,51 @@ fn a_part_sees_its_device_alone() {
             len: 1,
         },
     ];
-    let seen = on_parts(&parts, |p| Ok((p.start, selected_devices()))).unwrap();
+    let stop = crate::pipeline::CancelToken::new();
+    let seen = on_parts(&parts, &stop, |p| Ok((p.start, selected_devices()))).unwrap();
     assert_eq!(seen, [(0, vec![0]), (1, vec![1])]);
     assert!(selected_devices().len() >= 2);
-    let failed = on_parts(&parts, |p| match p.dev {
+    let failed = on_parts(&parts, &stop, |p| match p.dev {
         1 => Err(crate::error::Error::Backend("part 1".into())),
         _ => Ok(()),
     });
     assert!(failed.is_err());
+}
+
+// The first part to fail cancels the token the others check, and its error,
+// not their cancellation, is the call's.
+#[test]
+fn a_failing_part_stops_the_others() {
+    if !two_devices() {
+        return;
+    }
+    let parts = [
+        DevicePart {
+            dev: 1,
+            start: 0,
+            len: 1,
+        },
+        DevicePart {
+            dev: 0,
+            start: 1,
+            len: 1,
+        },
+    ];
+    let stop = crate::pipeline::CancelToken::new();
+    let start = std::time::Instant::now();
+    let r: crate::error::Result<Vec<()>> = on_parts(&parts, &stop, |p| {
+        if p.start == 1 {
+            return Err(crate::error::Error::Backend("part 1 fails".into()));
+        }
+        while start.elapsed() < std::time::Duration::from_secs(20) {
+            crate::pipeline::check_cancel(Some(&stop))?;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Ok(())
+    });
+    let e = r.unwrap_err();
+    assert!(e.to_string().contains("part 1 fails"), "{e}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
 
 // One thread reconstructing on one device and then on another: each device

@@ -198,7 +198,14 @@ pub(crate) fn lamino_streaming_normalized(
 /// to the writer stay written — cancellation truncates the run, it does not
 /// roll it back. A default token never cancels.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(std::sync::Arc<std::sync::atomic::AtomicBool>);
+pub struct CancelToken(std::sync::Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: std::sync::atomic::AtomicBool,
+    /// A token whose cancellation this one's follows.
+    parent: Option<CancelToken>,
+}
 
 impl CancelToken {
     /// A fresh, not-cancelled token.
@@ -208,12 +215,27 @@ impl CancelToken {
 
     /// Request cancellation; every clone observes it at its next check.
     pub fn cancel(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::Relaxed)
+        self.0.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+            || self
+                .0
+                .parent
+                .as_ref()
+                .is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// A token cancelled with this one, or on its own without cancelling this.
+    pub(crate) fn child(&self) -> CancelToken {
+        CancelToken(std::sync::Arc::new(CancelState {
+            cancelled: Default::default(),
+            parent: Some(self.clone()),
+        }))
     }
 }
 
@@ -505,9 +527,11 @@ impl ReconSteps {
         let backend = engine.backend();
         let chunk = self.chunk_rows.max(1);
         let cuda = backend.device() == crate::backend::DeviceKind::Cuda;
-        // The reader thread polls its own clone (to stop issuing reads early);
-        // the compute loop's check is the one that surfaces `Cancelled`.
-        let cancel_reader = self.cancel.clone();
+        // Cancelled with `self.cancel`, or by the first compute worker to fail.
+        // The reader polls its own clone (to stop issuing reads early); the
+        // compute loop's check is the one that surfaces `Cancelled`.
+        let stop = self.cancel.child();
+        let cancel_reader = stop.clone();
 
         // read thread → compute (one worker per device part) → write thread,
         // each bounded. The reader learns the slice count, so it divides the
@@ -692,7 +716,7 @@ impl ReconSteps {
                             rx,
                             write_tx.clone(),
                             spent,
-                            &self.cancel,
+                            &stop,
                             backend,
                             geom,
                             (algorithm, max_rows),
@@ -701,7 +725,7 @@ impl ReconSteps {
                         )
                     };
                     match cuda {
-                        true => crate::cuda::on_parts(&parts, worker).map(drop),
+                        true => crate::cuda::on_parts(&parts, &stop, worker).map(drop),
                         false => parts.iter().try_for_each(|&p| worker(p)),
                     }
                 }
