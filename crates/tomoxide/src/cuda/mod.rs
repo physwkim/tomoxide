@@ -9970,10 +9970,25 @@ mod cuda_impl {
         c2lp2: DevBuf,
     }
 
-    impl LpRecDev {
-        /// Precompute the log-polar grids on the host (`fft` backs the small
-        /// precompute transforms — the CUDA backend's own Fft is fine) and upload
-        /// them.
+    /// [`LpRecDev`]'s grids on the host, laid out for upload: built once and
+    /// uploaded to every device that reconstructs with them.
+    struct LpRecHost {
+        ntheta: usize,
+        nrho: usize,
+        kfull: Vec<f32>,
+        lpids: Vec<i32>,
+        wids: Vec<i32>,
+        cids: Vec<i32>,
+        lp2p1: Vec<f32>,
+        lp2p2: Vec<f32>,
+        lp2p1w: Vec<f32>,
+        lp2p2w: Vec<f32>,
+        c2lp1: Vec<f32>,
+        c2lp2: Vec<f32>,
+    }
+
+    impl LpRecHost {
+        /// Precompute the log-polar grids on the host.
         fn new(n: usize, nproj: usize) -> Result<Self> {
             use crate::recon::lprec::{build_grids, LP_NSPAN};
             // build_grids' handful of small setup FFTs (adjoint zeta kernel + two
@@ -10022,22 +10037,47 @@ mod cuda_impl {
                 }
                 v
             };
+            Ok(LpRecHost {
+                ntheta,
+                nrho,
+                kfull: kfull_half,
+                lpids: to_padded_i32(&grids.lpids),
+                wids: to_padded_i32(&grids.wids),
+                cids: to_i32(&grids.cids),
+                lp2p1: concat(&grids.lp2p1),
+                lp2p2: concat(&grids.lp2p2),
+                lp2p1w: concat(&grids.lp2p1w),
+                lp2p2w: concat(&grids.lp2p2w),
+                c2lp1: concat(&grids.c2lp1),
+                c2lp2: concat(&grids.c2lp2),
+            })
+        }
+    }
+
+    impl LpRecDev {
+        /// Precompute the log-polar grids on the host and upload them.
+        fn new(n: usize, nproj: usize) -> Result<Self> {
+            Self::upload(&LpRecHost::new(n, nproj)?)
+        }
+
+        /// Upload `host`'s grids to the current device.
+        fn upload(host: &LpRecHost) -> Result<Self> {
             Ok(LpRecDev {
-                ntheta: grids.ntheta,
-                nrho: grids.nrho,
-                n_lp: grids.lpids.len(),
-                n_w: grids.wids.len(),
-                n_c: grids.cids.len(),
-                kfull: DevBuf::from_host_f32(&kfull_half)?,
-                lpids: DevBuf::from_host_i32(&to_padded_i32(&grids.lpids))?,
-                wids: DevBuf::from_host_i32(&to_padded_i32(&grids.wids))?,
-                cids: DevBuf::from_host_i32(&to_i32(&grids.cids))?,
-                lp2p1: DevBuf::from_host_f32(&concat(&grids.lp2p1))?,
-                lp2p2: DevBuf::from_host_f32(&concat(&grids.lp2p2))?,
-                lp2p1w: DevBuf::from_host_f32(&concat(&grids.lp2p1w))?,
-                lp2p2w: DevBuf::from_host_f32(&concat(&grids.lp2p2w))?,
-                c2lp1: DevBuf::from_host_f32(&concat(&grids.c2lp1))?,
-                c2lp2: DevBuf::from_host_f32(&concat(&grids.c2lp2))?,
+                ntheta: host.ntheta,
+                nrho: host.nrho,
+                n_lp: host.lpids.len(),
+                n_w: host.wids.len(),
+                n_c: host.cids.len(),
+                kfull: DevBuf::from_host_f32(&host.kfull)?,
+                lpids: DevBuf::from_host_i32(&host.lpids)?,
+                wids: DevBuf::from_host_i32(&host.wids)?,
+                cids: DevBuf::from_host_i32(&host.cids)?,
+                lp2p1: DevBuf::from_host_f32(&host.lp2p1)?,
+                lp2p2: DevBuf::from_host_f32(&host.lp2p2)?,
+                lp2p1w: DevBuf::from_host_f32(&host.lp2p1w)?,
+                lp2p2w: DevBuf::from_host_f32(&host.lp2p2w)?,
+                c2lp1: DevBuf::from_host_f32(&host.c2lp1)?,
+                c2lp2: DevBuf::from_host_f32(&host.c2lp2)?,
             })
         }
 
@@ -10224,38 +10264,38 @@ mod cuda_impl {
                 .as_slice()
                 .ok_or_else(|| Error::InvalidParam("non-contiguous sinogram".into()))?;
 
-            let devices = selected_devices();
-            ck(
-                unsafe { ffi::tomoxide_cuda_set_device(*devices.first().unwrap_or(&0)) },
-                "set_device",
-            )?;
-
-            // Precompute + upload the geometry grids once (shared device runtime).
-            let lp = LpRecDev::new(n, nproj)?;
-            let (nrho, ntheta) = (lp.nrho, lp.ntheta);
-
-            // z-tile so the [tile, nrho, ntheta] complex work buffer (plus the g
-            // and f tiles) fits. A third of free memory leaves headroom for the
-            // cuFFT plan and the resident grid uploads.
-            let fsz = std::mem::size_of::<f32>();
-            let per_slice = nrho * ntheta * 2 * fsz + nproj * ncols * fsz + n * n * fsz;
-            let tile = (device_free_bytes() / 3 / per_slice.max(1)).clamp(1, nz);
-
-            let mut vol = vec![0.0f32; nz * n * n];
-            let mut z = 0;
-            while z < nz {
-                let cz = tile.min(nz - z);
-                let g = DevBuf::from_host_f32(&raw[z * nproj * ncols..(z + cz) * nproj * ncols])?;
-                let flc = DevBuf::zeroed(lp.flc_bytes(cz))?;
-                let f = DevBuf::zeroed(cz * n * n * fsz)?; // scatter accumulates → zeroed
-                lp.run(g.ptr, flc.ptr, f.ptr, cz, nproj, n)?;
-                ck(unsafe { ffi::tomoxide_cuda_sync() }, "lprec sync")?;
-                f.to_host_f32(&mut vol[z * n * n..(z + cz) * n * n])?;
-                z += cz;
-            }
+            // Precompute the geometry grids once; each device uploads them.
+            let host = LpRecHost::new(n, nproj)?;
+            // Slices are independent: one contiguous part of them per device.
+            let parts = super::device_parts(nz, 1, nz * n * n * nproj, super::MIN_PART_WORK);
+            let vol = super::on_parts(&parts, |p| {
+                let lp = LpRecDev::upload(&host)?;
+                let (nrho, ntheta) = (lp.nrho, lp.ntheta);
+                // z-tile so the [tile, nrho, ntheta] complex work buffer (plus the g
+                // and f tiles) fits. A third of free memory leaves headroom for the
+                // cuFFT plan and the resident grid uploads.
+                let fsz = std::mem::size_of::<f32>();
+                let per_slice = nrho * ntheta * 2 * fsz + nproj * ncols * fsz + n * n * fsz;
+                let tile = (device_free_bytes() / 3 / per_slice.max(1)).clamp(1, p.len.max(1));
+                let raw = &raw[p.start * nproj * ncols..(p.start + p.len) * nproj * ncols];
+                let mut vol = vec![0.0f32; p.len * n * n];
+                let mut z = 0;
+                while z < p.len {
+                    let cz = tile.min(p.len - z);
+                    let g =
+                        DevBuf::from_host_f32(&raw[z * nproj * ncols..(z + cz) * nproj * ncols])?;
+                    let flc = DevBuf::zeroed(lp.flc_bytes(cz))?;
+                    let f = DevBuf::zeroed(cz * n * n * fsz)?; // scatter accumulates → zeroed
+                    lp.run(g.ptr, flc.ptr, f.ptr, cz, nproj, n)?;
+                    ck(unsafe { ffi::tomoxide_cuda_sync() }, "lprec sync")?;
+                    f.to_host_f32(&mut vol[z * n * n..(z + cz) * n * n])?;
+                    z += cz;
+                }
+                Ok(vol)
+            })?;
 
             Ok(Volume::new(
-                Array3::from_shape_vec((nz, n, n), vol)
+                Array3::from_shape_vec((nz, n, n), super::concat_parts(vol))
                     .map_err(|e| Error::InvalidParam(format!("cuda lprec shape: {e}")))?,
             ))
         }

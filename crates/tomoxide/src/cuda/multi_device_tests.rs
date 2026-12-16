@@ -46,7 +46,8 @@ fn bitwise(a: &[f32], b: &[f32]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
-// Slices split over two devices. fbp's filter
+// Slices split over two devices. lprec's per-slice runtime does not depend on
+// the slices around it, so its parts are bitwise one device's. fbp's filter
 // batches the part's rows, and cuFFT rounds by batch size: the f32 FFT floor.
 // fourierrec packs slice s with s + nz/2 of whatever it reconstructs at once,
 // and a slice's rounding follows its partner's: one device reconstructing this
@@ -80,10 +81,20 @@ fn slices_split_over_two_devices_match_one() {
                 .0
         })
     };
-    for (algorithm, tol) in [(Algorithm::Fbp, 2e-6), (Algorithm::Fourierrec, 2e-5)] {
+    for (algorithm, tol) in [
+        (Algorithm::Lprec, 0.0),
+        (Algorithm::Fbp, 2e-6),
+        (Algorithm::Fourierrec, 2e-5),
+    ] {
         let (one, two) = (recon("0", algorithm), recon("0,1", algorithm));
         let d = max_rel(&one, &two);
         assert!(d <= tol, "{algorithm:?}: max |Δ| {d:e} of the peak");
+        if tol == 0.0 {
+            assert!(
+                bitwise(&one, &two),
+                "{algorithm:?} is not bitwise one device's"
+            );
+        }
     }
 }
 
