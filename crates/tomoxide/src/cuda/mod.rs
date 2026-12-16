@@ -94,8 +94,9 @@ impl LamNorm {
 /// CUDA device indices a CUDA reconstruction will use, in order. Mirrors the
 /// internal selection: `TOMOXIDE_CUDA_DEVICES` (comma-separated indices) when set
 /// and non-empty, else all visible devices; an empty/invalid override falls back
-/// to `[0]`. Returns `[]` without the `cuda` feature. The multi-GPU `recon`
-/// orchestrator fans one z-shard process per returned index.
+/// to `[0]`. Inside one device's part of a split job it is that device alone.
+/// Returns `[]` without the `cuda` feature. The multi-GPU `recon` orchestrator
+/// fans one z-shard process per returned index.
 pub fn selected_devices() -> Vec<i32> {
     #[cfg(not(feature = "cuda"))]
     {
@@ -104,6 +105,133 @@ pub fn selected_devices() -> Vec<i32> {
     #[cfg(feature = "cuda")]
     {
         cuda_impl::selected_devices()
+    }
+}
+
+/// One device's part of a job split by [`device_parts`]: units `start ..
+/// start + len` on device `dev`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DevicePart {
+    pub(crate) dev: i32,
+    pub(crate) start: usize,
+    pub(crate) len: usize,
+}
+
+/// The least work, in voxel-angle updates (output voxels × projection angles),
+/// worth a device of its own when a job's parts share nothing but their input
+/// (slices of a stack, rows of a band). Where splitting stopped gaining on two
+/// RTX 5090s already running: a band focus gradient at 64² px × 3600 angles
+/// took 14.2 → 14.0 ms over 10 rows and 15.9 → 14.7 ms over 30.
+pub(crate) const MIN_PART_WORK: usize = 1 << 28;
+
+/// How every multi-device job is divided: `0..units`, a job of `work`
+/// voxel-angle updates spread evenly over its units, in contiguous near-equal
+/// parts, one per device of `devices` in order, over as many devices as each
+/// get at least `min_work`. Each part is a whole number of `granule` units,
+/// but the last.
+fn split_parts(
+    devices: &[i32],
+    units: usize,
+    granule: usize,
+    work: usize,
+    min_work: usize,
+) -> Vec<DevicePart> {
+    let granule = granule.max(1);
+    let groups = units.div_ceil(granule);
+    let k = devices.len().min(groups).min(work / min_work.max(1)).max(1);
+    let (base, rem) = (groups / k, groups % k);
+    let mut start = 0;
+    (0..k)
+        .map(|i| {
+            let len = ((base + usize::from(i < rem)) * granule).min(units - start);
+            let part = DevicePart {
+                dev: devices.get(i).copied().unwrap_or(0),
+                start,
+                len,
+            };
+            start += len;
+            part
+        })
+        .collect()
+}
+
+/// [`split_parts`] over [`selected_devices`].
+pub(crate) fn device_parts(
+    units: usize,
+    granule: usize,
+    work: usize,
+    min_work: usize,
+) -> Vec<DevicePart> {
+    split_parts(&selected_devices(), units, granule, work, min_work)
+}
+
+/// Run `f` on every part at once, each on its part's device: the first part
+/// on the calling thread, the others on threads of their own. While it runs,
+/// [`selected_devices`] is that device alone, so nothing it calls splits
+/// again. The results come back in part order, or the first part's error.
+pub(crate) fn on_parts<T: Send>(
+    parts: &[DevicePart],
+    f: impl Fn(DevicePart) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    #[cfg(not(feature = "cuda"))]
+    {
+        parts.iter().map(|&p| f(p)).collect()
+    }
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::on_parts(parts, f)
+    }
+}
+
+/// `parts`' outputs laid end to end, without a copy when there is one.
+pub(crate) fn concat_parts(mut parts: Vec<Vec<f32>>) -> Vec<f32> {
+    if parts.len() == 1 {
+        return parts.pop().unwrap_or_default();
+    }
+    parts.concat()
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod multi_device_tests;
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    fn lens(parts: &[DevicePart]) -> Vec<(i32, usize, usize)> {
+        parts.iter().map(|p| (p.dev, p.start, p.len)).collect()
+    }
+
+    // A job of exactly the threshold per device spreads over both; one unit
+    // of work short of it per device stays on the first.
+    #[test]
+    fn a_device_takes_a_part_from_the_threshold_on() {
+        let both = split_parts(&[3, 5], 10, 1, 2 * MIN_PART_WORK, MIN_PART_WORK);
+        assert_eq!(lens(&both), [(3, 0, 5), (5, 5, 5)]);
+        let one = split_parts(&[3, 5], 10, 1, 2 * MIN_PART_WORK - 1, MIN_PART_WORK);
+        assert_eq!(lens(&one), [(3, 0, 10)]);
+        // Three devices' worth of work over two devices: one part each.
+        let two = split_parts(&[3, 5], 10, 1, 3 * MIN_PART_WORK, MIN_PART_WORK);
+        assert_eq!(lens(&two), [(3, 0, 5), (5, 5, 5)]);
+    }
+
+    #[test]
+    fn parts_are_whole_granules_but_the_last() {
+        let p = split_parts(&[0, 1, 2], 11, 2, usize::MAX, 1);
+        assert_eq!(lens(&p), [(0, 0, 4), (1, 4, 4), (2, 8, 3)]);
+        // Fewer granules than devices: one part each.
+        let p = split_parts(&[0, 1, 2], 3, 2, usize::MAX, 1);
+        assert_eq!(lens(&p), [(0, 0, 2), (1, 2, 1)]);
+    }
+
+    #[test]
+    fn no_device_or_no_work_is_one_part() {
+        assert_eq!(lens(&split_parts(&[], 7, 1, usize::MAX, 1)), [(0, 0, 7)]);
+        assert_eq!(
+            lens(&split_parts(&[0, 1], 0, 1, usize::MAX, 1)),
+            [(0, 0, 0)]
+        );
+        assert_eq!(lens(&split_parts(&[0, 1], 9, 1, 0, 1)), [(0, 0, 9)]);
     }
 }
 
@@ -8623,52 +8751,35 @@ mod cuda_impl {
         let host_gf: &[Vec<f32>] = &host_gf;
         let angle_chunks: &[(usize, usize)] = &angle_chunks;
 
-        // Tile the output rh axis (device-0 budget/index bound), then process the
-        // tiles in rounds of `k` — one tile per GPU per round.
+        // Rounds of up to one memory tile (first-device budget/index bound) per
+        // device, each split over the devices by the device rule, its parts
+        // handed to `on_tile` in row order before the next round starts.
         let ncproj_max = angle_chunks.iter().map(|&(_, l)| l).max().unwrap_or(0);
         let ncz = lamino_ncz(n, nz, ncols, ncproj_max, device_free_bytes());
-        let tiles = even_z_chunks(rh, rh.div_ceil(ncz.max(1)).max(1));
-        let k = devices.len().max(1);
-
-        for round in tiles.chunks(k) {
+        let round = ncz.max(1) * devices.len().max(1);
+        for (r0, rlen) in even_z_chunks(rh, rh.div_ceil(round).max(1)) {
             check_cancel(cancel)?;
-            let parts: Vec<Result<Vec<f32>>> = std::thread::scope(|scope| {
-                round
-                    .iter()
-                    .copied()
-                    .zip(devices.iter().copied())
-                    .map(|((tz0, tlen), dev)| {
-                        scope.spawn(move || -> Result<Vec<f32>> {
-                            ck(unsafe { ffi::tomoxide_cuda_set_device(dev) }, "set_device")?;
-                            lamino_backproject_shard(
-                                host_gf,
-                                angle_chunks,
-                                theta,
-                                nz,
-                                nproj,
-                                ncols,
-                                n,
-                                phi,
-                                tz0,
-                                tlen,
-                                rh,
-                                device_free_bytes(),
-                            )
-                        })
-                    })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(Error::Backend("cuda lamino worker panicked".into()))
-                        })
-                    })
-                    .collect()
-            });
-            for (&(tz0, tlen), part) in round.iter().zip(parts) {
-                let arr = Array3::from_shape_vec((tlen, n, n), part?)
+            let parts = super::device_parts(rlen, 1, rlen * n * n * nproj, super::MIN_PART_WORK);
+            let tiles = super::on_parts(&parts, |p| {
+                lamino_backproject_shard(
+                    host_gf,
+                    angle_chunks,
+                    theta,
+                    nz,
+                    nproj,
+                    ncols,
+                    n,
+                    phi,
+                    r0 + p.start,
+                    p.len,
+                    rh,
+                    device_free_bytes(),
+                )
+            })?;
+            for (p, tile) in parts.iter().zip(tiles) {
+                let arr = Array3::from_shape_vec((p.len, n, n), tile)
                     .map_err(|e| Error::InvalidParam(format!("cuda lamino tile shape: {e}")))?;
-                on_tile(tz0, &Volume::new(arr))?;
+                on_tile(r0 + p.start, &Volume::new(arr))?;
             }
         }
         Ok((rh, n, n))
@@ -8789,32 +8900,28 @@ mod cuda_impl {
                 }
                 let lamino_angle_deg = lamino_tilt_deg(phi);
                 let rh = params.lamino_height(nz, lamino_angle_deg);
-                let devices = selected_devices();
                 // Multi-GPU: shard the OUTPUT rh axis across devices. Unlike
                 // parallel-beam FBP (which shards detector rows = output slices),
                 // laminography needs the whole nz filtered stack for any output
-                // slab, so filter ONCE on device 0 into a host-resident stack, then
-                // back-project disjoint rh ranges concurrently, one GPU each, each
-                // reading the shared (read-only) filtered stack. Like the FBP split
-                // this differs from single-GPU at the cuFFT floor (chunked filter
-                // batch) but is internally deterministic. Require ≥2 output rows per
-                // device so a tiny rh does not spawn idle threads.
-                let k = devices.len().min(rh / 2).max(1);
-                if k <= 1 {
-                    ck(
-                        unsafe { ffi::tomoxide_cuda_set_device(*devices.first().unwrap_or(&0)) },
-                        "set_device",
-                    )?;
-                    let vol = analytic_lamino_stream(
-                        raw, &w, theta, nz, nproj, ncols, n, pad, pad_side, phi, rh,
-                    )?;
+                // slab, so filter ONCE on the first device into a host-resident
+                // stack, then back-project disjoint rh ranges concurrently, one GPU
+                // each, each reading the shared (read-only) filtered stack. Like the
+                // FBP split this differs from single-GPU at the cuFFT floor (chunked
+                // filter batch) but is internally deterministic.
+                let parts = super::device_parts(rh, 1, rh * n * n * nproj, super::MIN_PART_WORK);
+                if parts.len() == 1 {
+                    let vol = super::on_parts(&parts, |_| {
+                        analytic_lamino_stream(
+                            raw, &w, theta, nz, nproj, ncols, n, pad, pad_side, phi, rh,
+                        )
+                    })?;
                     return Ok(Volume::new(
-                        Array3::from_shape_vec((rh, n, n), vol)
+                        Array3::from_shape_vec((rh, n, n), super::concat_parts(vol))
                             .map_err(|e| Error::InvalidParam(format!("cuda volume shape: {e}")))?,
                     ));
                 }
                 ck(
-                    unsafe { ffi::tomoxide_cuda_set_device(devices[0]) },
+                    unsafe { ffi::tomoxide_cuda_set_device(parts[0].dev) },
                     "set_device",
                 )?;
                 let (host_gf, angle_chunks) = lamino_filter_to_host(
@@ -8826,46 +8933,24 @@ mod cuda_impl {
                     device_free_bytes(),
                     None,
                 )?;
-                let host_gf: &[Vec<f32>] = &host_gf;
-                let angle_chunks: &[(usize, usize)] = &angle_chunks;
-                let parts: Vec<Result<Vec<f32>>> = std::thread::scope(|scope| {
-                    even_z_chunks(rh, k)
-                        .into_iter()
-                        .zip(devices.iter().copied())
-                        .map(|((rh0, rh_len), dev)| {
-                            scope.spawn(move || -> Result<Vec<f32>> {
-                                ck(unsafe { ffi::tomoxide_cuda_set_device(dev) }, "set_device")?;
-                                lamino_backproject_shard(
-                                    host_gf,
-                                    angle_chunks,
-                                    theta,
-                                    nz,
-                                    nproj,
-                                    ncols,
-                                    n,
-                                    phi,
-                                    rh0,
-                                    rh_len,
-                                    rh,
-                                    device_free_bytes(),
-                                )
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .map(|h| {
-                            h.join().unwrap_or_else(|_| {
-                                Err(Error::Backend("cuda lamino worker panicked".into()))
-                            })
-                        })
-                        .collect()
-                });
-                let mut vol = Vec::with_capacity(rh * n * n);
-                for p in parts {
-                    vol.extend(p?);
-                }
+                let vol = super::on_parts(&parts, |p| {
+                    lamino_backproject_shard(
+                        &host_gf,
+                        &angle_chunks,
+                        theta,
+                        nz,
+                        nproj,
+                        ncols,
+                        n,
+                        phi,
+                        p.start,
+                        p.len,
+                        rh,
+                        device_free_bytes(),
+                    )
+                })?;
                 return Ok(Volume::new(
-                    Array3::from_shape_vec((rh, n, n), vol)
+                    Array3::from_shape_vec((rh, n, n), super::concat_parts(vol))
                         .map_err(|e| Error::InvalidParam(format!("cuda volume shape: {e}")))?,
                 ));
             }
@@ -8934,72 +9019,28 @@ mod cuda_impl {
 
             let vol = match algorithm {
                 Algorithm::Fbp | Algorithm::Linerec => {
-                    let devices = selected_devices();
-                    let k = devices.len().min(nz);
-                    if k <= 1 {
-                        ck(
-                            unsafe {
-                                ffi::tomoxide_cuda_set_device(*devices.first().unwrap_or(&0))
-                            },
-                            "set_device",
-                        )?;
-                        analytic_fbp_stream(raw, &w, theta, nz, nproj, ncols, n, pad, pad_side)?
-                    } else {
-                        // Contiguous z-chunks (sizes differ by ≤1), one GPU each,
-                        // run concurrently; each thread owns its device's buffers.
-                        //
-                        // The back-projection is deterministic and per-slice
-                        // independent, but the cuFFT filter batch is nz_chunk·nproj
-                        // — cuFFT picks its algorithm by batch size, so chunked vs
-                        // whole-stack filtering round differently. Multi-GPU output
-                        // therefore differs from single-GPU at the single-precision
-                        // FFT floor (~1e-7 relative); each device is bit-identical
-                        // to the others and every config is internally
-                        // deterministic. Bit-exactness across device counts would
-                        // require filtering the full stack on every device (4×
-                        // redundant filter+upload) and is intentionally not paid.
-                        //
-                        // Capture as shared slices so each `move` worker copies a
-                        // reference rather than moving the owned buffers.
-                        let w: &[f32] = &w;
-                        let parts: Vec<Result<Vec<f32>>> = std::thread::scope(|scope| {
-                            even_z_chunks(nz, k)
-                                .into_iter()
-                                .zip(devices.iter().copied())
-                                .map(|((a, len), dev)| {
-                                    scope.spawn(move || -> Result<Vec<f32>> {
-                                        ck(
-                                            unsafe { ffi::tomoxide_cuda_set_device(dev) },
-                                            "set_device",
-                                        )?;
-                                        analytic_fbp_stream(
-                                            &raw[a * nproj * ncols..(a + len) * nproj * ncols],
-                                            &w[a * nfreq2..(a + len) * nfreq2],
-                                            theta,
-                                            len,
-                                            nproj,
-                                            ncols,
-                                            n,
-                                            pad,
-                                            pad_side,
-                                        )
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                                .into_iter()
-                                .map(|h| {
-                                    h.join().unwrap_or_else(|_| {
-                                        Err(Error::Backend("cuda analytic worker panicked".into()))
-                                    })
-                                })
-                                .collect()
-                        });
-                        let mut vol = Vec::with_capacity(nz * n * n);
-                        for p in parts {
-                            vol.extend(p?);
-                        }
-                        vol
-                    }
+                    // Each slice is reconstructed from its own sinogram rows alone,
+                    // so the z-stack splits into one contiguous part per device. The
+                    // cuFFT filter batch is the part's and cuFFT picks its algorithm
+                    // by batch size, so a split volume differs from one device's at
+                    // the f32 FFT floor (~1e-7 relative).
+                    let parts =
+                        super::device_parts(nz, 1, nz * n * n * nproj, super::MIN_PART_WORK);
+                    let w: &[f32] = &w;
+                    super::concat_parts(super::on_parts(&parts, |p| {
+                        let (a, len) = (p.start, p.len);
+                        analytic_fbp_stream(
+                            &raw[a * nproj * ncols..(a + len) * nproj * ncols],
+                            &w[a * nfreq2..(a + len) * nfreq2],
+                            theta,
+                            len,
+                            nproj,
+                            ncols,
+                            n,
+                            pad,
+                            pad_side,
+                        )
+                    })?)
                 }
                 Algorithm::Fourierrec => {
                     // nz is even here by the pad above.
@@ -9216,12 +9257,75 @@ mod cuda_impl {
         }
     }
 
+    thread_local! {
+        /// The device this thread's part of a split job runs on.
+        static PINNED: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// [`PINNED`] to `dev` and the thread on it, until dropped.
+    struct Pin(Option<i32>);
+
+    impl Pin {
+        fn new(dev: i32) -> Result<Self> {
+            let pin = Pin(PINNED.replace(Some(dev)));
+            ck(unsafe { ffi::tomoxide_cuda_set_device(dev) }, "set_device")?;
+            Ok(pin)
+        }
+    }
+
+    impl Drop for Pin {
+        fn drop(&mut self) {
+            PINNED.set(self.0);
+        }
+    }
+
+    /// See [`super::on_parts`].
+    pub(super) fn on_parts<T: Send>(
+        parts: &[super::DevicePart],
+        f: impl Fn(super::DevicePart) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let run = |p: super::DevicePart| -> Result<T> {
+            let _pin = Pin::new(p.dev)?;
+            f(p)
+        };
+        let Some((&first, rest)) = parts.split_first() else {
+            return Ok(Vec::new());
+        };
+        if rest.is_empty() {
+            return Ok(vec![run(first)?]);
+        }
+        std::thread::scope(|s| {
+            let others: Vec<_> = rest
+                .iter()
+                .map(|&p| {
+                    s.spawn(move || {
+                        let r = run(p);
+                        // The thread ends here; its cuFFT plans would stay on
+                        // the device until the process does.
+                        let _ = unsafe { ffi::tomoxide_fft_release_thread() };
+                        r
+                    })
+                })
+                .collect();
+            let mut out = vec![run(first)];
+            out.extend(others.into_iter().map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(Error::Backend("cuda device worker panicked".into())))
+            }));
+            out.into_iter().collect()
+        })
+    }
+
     /// Devices to spread the per-slice loop over. Default is **all** visible
     /// devices (multi-GPU); `TOMOXIDE_CUDA_DEVICES` overrides with a
     /// comma-separated index list — e.g. `0` pins a single GPU, `0,2` uses two.
     /// Out-of-range / unparsable entries are dropped; an empty result falls back
-    /// to device 0.
+    /// to device 0. A thread running one device's part of a split job
+    /// ([`on_parts`]) sees that device alone.
     pub(super) fn selected_devices() -> Vec<i32> {
+        if let Some(dev) = PINNED.get() {
+            return vec![dev];
+        }
         let count = unsafe { ffi::tomoxide_cuda_device_count() }.max(0);
         if let Ok(s) = std::env::var("TOMOXIDE_CUDA_DEVICES") {
             if !s.trim().is_empty() {

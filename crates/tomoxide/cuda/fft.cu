@@ -388,4 +388,17 @@ int tomoxide_fft_2d_async(void* data, size_t rows, size_t cols, size_t batch, in
   return (int) cudaGetLastError();
 }
 
+// Destroy this thread's cached plans and free its work area, for a thread about
+// to exit while its device's context is alive: a short-lived worker would
+// otherwise leave them on the device until the process ends.
+int tomoxide_fft_release_thread() {
+  int rc = (int) cudaStreamSynchronize(cudaStreamPerThread);
+  for (auto& kv : g_plans) cufftDestroy(kv.second);
+  g_plans.clear();
+  if (g_work) cudaFree(g_work);
+  g_work = nullptr;
+  g_work_bytes = 0;
+  return rc;
+}
+
 }  // extern "C"

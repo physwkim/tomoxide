@@ -1185,6 +1185,11 @@ unsafe extern "C" {
         inverse: i32,
     ) -> i32;
 
+    /// Destroy the calling thread's cached `tomoxide_fft_*` plans and free its
+    /// work area, after draining its stream. For a thread that is about to exit.
+    #[must_use]
+    pub fn tomoxide_fft_release_thread() -> i32;
+
     /// The sub-batch the `tomoxide_fft_*` entry points above would run
     /// `(rank, n0, n1, batch, type)` in: `batch` itself when cuFFT's scratch for
     /// the whole batch already fits the per-plan cap, and a smaller divisor when
