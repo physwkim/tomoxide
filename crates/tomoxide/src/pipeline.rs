@@ -245,6 +245,8 @@ pub struct ReconSteps {
     pub chunk_rows: usize,
     /// Cooperative cancellation, checked between chunks (default: never fires).
     cancel: CancelToken,
+    /// The least work a device takes on in a streamed run.
+    min_part_work: usize,
 }
 
 impl ReconSteps {
@@ -253,6 +255,7 @@ impl ReconSteps {
         ReconSteps {
             chunk_rows: chunk_rows.max(1),
             cancel: CancelToken::new(),
+            min_part_work: MIN_STREAMED_PART_WORK,
         }
     }
 
@@ -390,6 +393,12 @@ impl ReconSteps {
     }
 }
 
+/// [`crate::cuda::MIN_PART_WORK`] for a streamed run, which starts each of its
+/// devices for itself: a second RTX 5090 costs a `tomoxide recon` process
+/// ~80 ms, and at 800² px × 1200 angles took it 0.38 → 0.42 s over 128 rows
+/// and 0.56 → 0.52 s over 256.
+const MIN_STREAMED_PART_WORK: usize = 1 << 36;
+
 /// In-flight chunk slack per channel for [`ReconSteps::run_streaming_pipelined`].
 ///
 /// `sync_channel(PIPELINE_DEPTH)` lets the reader run up to `PIPELINE_DEPTH`
@@ -413,6 +422,11 @@ impl ReconSteps {
     /// reader thread, `make_writer` on the writer thread, and compute (which holds
     /// the backend) stays on the calling thread. Only [`Dataset`]/[`Volume`] (both
     /// `Send`) cross the bounded channels, so no trait change is needed.
+    ///
+    /// On CUDA the rows are divided over the selected devices by the rule every
+    /// multi-device job follows (`cuda::device_parts`), in whole chunks: each
+    /// device's part is reconstructed by its own compute worker, chunk for chunk
+    /// as one device would, and the reader feeds the parts in turn.
     ///
     /// Chunks carry their own row range `[r0, r1)` to the writer, which addresses
     /// each chunk by offset ([`VolumeWriter::write_chunk`](crate::io::VolumeWriter::write_chunk)),
@@ -490,13 +504,17 @@ impl ReconSteps {
         self.check_cancel()?;
         let backend = engine.backend();
         let chunk = self.chunk_rows.max(1);
+        let cuda = backend.device() == crate::backend::DeviceKind::Cuda;
         // The reader thread polls its own clone (to stop issuing reads early);
         // the compute loop's check is the one that surfaces `Cancelled`.
         let cancel_reader = self.cancel.clone();
 
-        // read thread → compute (this thread) → write thread, each bounded.
-        let (read_tx, read_rx) =
-            std::sync::mpsc::sync_channel::<(usize, usize, ChunkMsg)>(PIPELINE_DEPTH);
+        // read thread → compute (one worker per device part) → write thread,
+        // each bounded. The reader learns the slice count, so it divides the
+        // rows over the devices and hands compute the parts and their channels.
+        type ChunkRx = std::sync::mpsc::Receiver<(usize, usize, ChunkMsg)>;
+        let (plan_tx, plan_rx) =
+            std::sync::mpsc::sync_channel::<Vec<(crate::cuda::DevicePart, ChunkRx)>>(1);
         let (write_tx, write_rx) =
             std::sync::mpsc::sync_channel::<(usize, usize, Volume<f32>)>(PIPELINE_DEPTH);
         // One-shot: the reader thread (which owns `read_sizes`) hands the total
@@ -504,26 +522,23 @@ impl ReconSteps {
         // (H5/Zarr pre-size their container; TIFF's no-op ignores it).
         let (nz_tx, nz_rx) = std::sync::mpsc::sync_channel::<usize>(1);
         // Pinned-buffer recycle channel (raw mode only): the reader fills a
-        // staging buffer pulled from here and the compute thread returns it after
-        // upload, so the `POOL` page-locked buffers are allocated ONCE — a fresh
-        // `cudaHostAlloc` per chunk would cost more than the staging copy it saves.
-        // `POOL = PIPELINE_DEPTH + 1` keeps the reader a full depth ahead while one
-        // buffer is in flight on the compute thread.
-        const POOL: usize = PIPELINE_DEPTH + 1;
-        let (free_tx, free_rx) =
-            std::sync::mpsc::sync_channel::<Box<dyn crate::backend::HostBuffer>>(POOL);
+        // staging buffer pulled from here and a compute worker returns it after
+        // upload, so the page-locked buffers are allocated ONCE — a fresh
+        // `cudaHostAlloc` per chunk would cost more than the staging copy it
+        // saves. `PIPELINE_DEPTH` per part plus one keeps the reader a full depth
+        // ahead of every worker while one buffer is in flight.
+        let (free_tx, free_rx) = std::sync::mpsc::channel::<Box<dyn crate::backend::HostBuffer>>();
         let free_tx_reader = free_tx.clone();
-        // Output-volume recycle channel: the writer hands each spent volume's
-        // backing `Vec<f32>` back to the compute thread, which feeds it to the
-        // reconstructor (`give_reuse_buffer`) so the device→host download copies
-        // into a warm allocation instead of a fresh 536 MB one (~190 ms of
-        // first-touch page-faults per chunk avoided). Unbounded so the writer
-        // never blocks returning a buffer; circulation is bounded by the volume
-        // channel depth, so it cannot grow without limit.
-        let (out_free_tx, out_free_rx) = std::sync::mpsc::channel::<Vec<f32>>();
+        // Output-volume recycle pool: the writer hands each spent volume's
+        // backing `Vec<f32>` back for the compute workers, which feed one per
+        // chunk to their reconstructor (`give_reuse_buffer`) so the device→host
+        // download copies into a warm allocation instead of a fresh 536 MB one
+        // (~190 ms of first-touch page-faults per chunk avoided). Circulation is
+        // bounded by the volume channel depth, so it cannot grow without limit.
+        let spent = std::sync::Mutex::new(Vec::<Vec<f32>>::new());
 
         std::thread::scope(|s| {
-            // Reader thread: build its own reader, stream each chunk's rows.
+            // Reader thread: build its own reader, stream each part's chunks.
             let reader_handle = s.spawn(move || -> Result<()> {
                 let mut reader = make_reader()?;
                 let (nproj, nz, nx, _nflat, _ndark) = reader.read_sizes()?;
@@ -531,21 +546,46 @@ impl ReconSteps {
                 // z_end == usize::MAX). z0 >= z1 means an empty shard: still hand the
                 // writer the full count so it can reserve, then read nothing.
                 let z0 = z_start.min(nz);
-                let z1 = z_end.min(nz);
+                let z1 = z_end.min(nz).max(z0);
                 // Hand the writer the total slice count for `reserve` (ignore a
                 // send error: a dropped receiver means the writer/compute side
                 // already aborted, which the join below surfaces). This is the full
                 // `nz`, not the shard extent — the writer sizes the whole volume.
                 let _ = nz_tx.send(nz);
+                // Whole chunks to each device, so every chunk is the one a single
+                // device would reconstruct.
+                let parts = match cuda {
+                    true => crate::cuda::device_parts(
+                        z1 - z0,
+                        chunk,
+                        (z1 - z0) * nx * nx * nproj,
+                        self.min_part_work,
+                    ),
+                    false => vec![crate::cuda::DevicePart {
+                        dev: 0,
+                        start: 0,
+                        len: z1 - z0,
+                    }],
+                };
+                let mut txs = Vec::with_capacity(parts.len());
+                let mut plan = Vec::with_capacity(parts.len());
+                for &p in &parts {
+                    let (tx, rx) = std::sync::mpsc::sync_channel(PIPELINE_DEPTH);
+                    txs.push(tx);
+                    plan.push((p, rx));
+                }
+                if plan_tx.send(plan).is_err() {
+                    return Ok(());
+                }
                 // CUDA's device-resident raw path wants chunks read straight into a
                 // pinned staging buffer (direct-DMA H2D, no driver staging copy);
                 // CPU/wgpu take the owned-`Dataset` path.
                 let raw_mode = backend.wants_raw_chunks();
                 if raw_mode {
-                    // Prime the pool with `POOL` buffers sized to the largest chunk,
-                    // allocated once and recycled for the whole run.
+                    // Prime the pool, sized to the largest chunk, allocated once
+                    // and recycled for the whole run.
                     let max_len = nproj * chunk.min(nz.max(1)) * nx;
-                    for _ in 0..POOL {
+                    for _ in 0..parts.len() * PIPELINE_DEPTH + 1 {
                         if free_tx_reader
                             .send(backend.alloc_host_buffer(max_len))
                             .is_err()
@@ -553,54 +593,58 @@ impl ReconSteps {
                             return Ok(());
                         }
                     }
-                    let mut r0 = z0;
-                    while r0 < z1 {
+                }
+                // Only compute returns buffers now, so a wait for one ends when
+                // compute does.
+                drop(free_tx_reader);
+                // Chunk `i` of every part in turn, so each worker is fed.
+                let rounds = parts
+                    .iter()
+                    .map(|p| p.len.div_ceil(chunk))
+                    .max()
+                    .unwrap_or(0);
+                for i in 0..rounds {
+                    for (p, tx) in parts.iter().zip(&txs) {
+                        if i * chunk >= p.len {
+                            continue;
+                        }
                         if cancel_reader.is_cancelled() {
-                            break; // compute's check owns the Cancelled error
+                            return Ok(()); // compute's check owns the Cancelled error
                         }
-                        let r1 = (r0 + chunk).min(z1);
-                        let rows = r1 - r0;
-                        let need = nproj * rows * nx;
-                        // Recycle a pinned buffer (blocks until compute returns one).
-                        let mut buf = match free_rx.recv() {
-                            Ok(b) => b,
-                            Err(_) => break, // compute hung up
+                        let r0 = z0 + p.start + i * chunk;
+                        let r1 = (r0 + chunk).min(z0 + p.start + p.len);
+                        let msg = if raw_mode {
+                            let rows = r1 - r0;
+                            let need = nproj * rows * nx;
+                            // Recycle a pinned buffer (blocks until compute returns one).
+                            let Ok(mut buf) = free_rx.recv() else {
+                                return Ok(()); // compute hung up
+                            };
+                            let aux =
+                                reader.read_chunk_into(r0, r1, &mut buf.as_mut_slice()[..need])?;
+                            ChunkMsg::Raw {
+                                data: buf,
+                                dims: (nproj, rows, nx),
+                                flat: aux.flat,
+                                dark: aux.dark,
+                                theta: aux.theta,
+                            }
+                        } else {
+                            ChunkMsg::Host(reader.read_chunk(r0, r1)?)
                         };
-                        let aux =
-                            reader.read_chunk_into(r0, r1, &mut buf.as_mut_slice()[..need])?;
-                        let msg = ChunkMsg::Raw {
-                            data: buf,
-                            dims: (nproj, rows, nx),
-                            flat: aux.flat,
-                            dark: aux.dark,
-                            theta: aux.theta,
-                        };
-                        if read_tx.send((r0, r1, msg)).is_err() {
-                            break;
-                        }
-                        r0 = r1;
-                    }
-                } else {
-                    let mut r0 = z0;
-                    while r0 < z1 {
-                        if cancel_reader.is_cancelled() {
-                            break; // compute's check owns the Cancelled error
-                        }
-                        let r1 = (r0 + chunk).min(z1);
-                        let ds = reader.read_chunk(r0, r1)?;
                         // A send error means compute hung up (errored/aborted); stop
                         // reading — the compute side already owns the real error.
-                        if read_tx.send((r0, r1, ChunkMsg::Host(ds))).is_err() {
-                            break;
+                        if tx.send((r0, r1, msg)).is_err() {
+                            return Ok(());
                         }
-                        r0 = r1;
                     }
                 }
                 Ok(())
-                // read_tx drops here → compute's recv loop ends.
+                // The part senders drop here → each worker's recv loop ends.
             });
 
             // Writer thread: build its own writer, drain results by row range.
+            let spent = &spent;
             let writer_handle = s.spawn(move || -> Result<()> {
                 let mut writer = make_writer()?;
                 // Reserve from the reader's slice count before the first chunk.
@@ -611,31 +655,60 @@ impl ReconSteps {
                 }
                 while let Ok((r0, r1, vol)) = write_rx.recv() {
                     writer.write_chunk(&vol, r0, r1)?;
-                    // Return the spent volume's backing buffer to the compute
-                    // thread for reuse (ignore a send error: a finished compute
-                    // thread just lets the buffer drop). `into_raw_vec_and_offset`
-                    // is a move, not a copy — the volume is standard C-layout here.
-                    let _ = out_free_tx.send(vol.array.into_raw_vec_and_offset().0);
+                    // Return the spent volume's backing buffer for reuse.
+                    // `into_raw_vec_and_offset` is a move, not a copy — the volume
+                    // is standard C-layout here.
+                    let buf = vol.array.into_raw_vec_and_offset().0;
+                    spent
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(buf);
                 }
                 writer.finalize()?;
                 Ok(())
             });
 
-            // Compute on this thread (the backend lives here). Owns write_tx so it
-            // drops at the end of the loop, terminating the writer thread, and
-            // `free_tx` so spent pinned buffers return to the reader's pool.
-            let compute = compute_chunks(
-                read_rx,
-                write_tx,
-                free_tx,
-                out_free_rx,
-                &self.cancel,
-                backend,
-                geom,
-                algorithm,
-                params,
-                prep,
-            );
+            // Compute: one worker per part, each on its part's device (the
+            // backend lives here). The workers' `write_tx` clones and this one
+            // drop when they end, terminating the writer thread; `free_tx`
+            // clones return spent pinned buffers to the reader's pool.
+            let compute = match plan_rx.recv() {
+                // The reader died before planning; its join below owns the error.
+                Err(_) => Ok(()),
+                Ok(plan) => {
+                    let parts: Vec<_> = plan.iter().map(|(p, _)| *p).collect();
+                    let rxs: Vec<_> = plan
+                        .into_iter()
+                        .map(|(_, rx)| std::sync::Mutex::new(Some(rx)))
+                        .collect();
+                    let worker = |p: crate::cuda::DevicePart| {
+                        let i = parts.iter().position(|q| q.start == p.start).unwrap_or(0);
+                        let rx = rxs[i]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        let Some(rx) = rx else { return Ok(()) };
+                        compute_chunks(
+                            rx,
+                            write_tx.clone(),
+                            free_tx.clone(),
+                            spent,
+                            &self.cancel,
+                            backend,
+                            geom,
+                            algorithm,
+                            params,
+                            prep,
+                        )
+                    };
+                    match cuda {
+                        true => crate::cuda::on_parts(&parts, worker).map(drop),
+                        false => parts.iter().try_for_each(|&p| worker(p)),
+                    }
+                }
+            };
+            drop(write_tx);
+            drop(free_tx);
 
             // Join I/O threads, then surface the first error in causal order:
             // a reader error truncates the stream (compute ends Ok) so it must be
@@ -674,8 +747,8 @@ enum ChunkMsg {
 fn compute_chunks(
     read_rx: std::sync::mpsc::Receiver<(usize, usize, ChunkMsg)>,
     write_tx: std::sync::mpsc::SyncSender<(usize, usize, Volume<f32>)>,
-    free_tx: std::sync::mpsc::SyncSender<Box<dyn crate::backend::HostBuffer>>,
-    out_free: std::sync::mpsc::Receiver<Vec<f32>>,
+    free_tx: std::sync::mpsc::Sender<Box<dyn crate::backend::HostBuffer>>,
+    spent: &std::sync::Mutex<Vec<Vec<f32>>>,
     cancel: &CancelToken,
     backend: &dyn crate::backend::Backend,
     geom: &Geometry,
@@ -693,13 +766,15 @@ fn compute_chunks(
             // and lets the writer finalize what was already written.
             return Err(crate::error::Error::Cancelled);
         }
-        // Feed any volume buffers the writer has returned back to the
+        // Feed a volume buffer the writer has returned back to the
         // reconstructor so this chunk's device→host download reuses a warm
         // allocation (no-op for backends that build the volume on the host).
-        while let Ok(buf) = out_free.try_recv() {
-            if let Some(Some(r)) = recon.as_mut() {
-                r.give_reuse_buffer(buf);
-            }
+        let buf = spent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        if let (Some(buf), Some(Some(r))) = (buf, recon.as_mut()) {
+            r.give_reuse_buffer(buf);
         }
         let chunk_geom = chunk_geometry(geom, r0, r1);
         let vol = match msg {
@@ -966,5 +1041,145 @@ fn recon_chunk_reusing(
     match slot.as_mut().expect("slot built above").as_mut() {
         Some(s) => s.reconstruct_chunk(sino, chunk_geom),
         None => crate::recon::recon(sino, chunk_geom, algorithm, params, backend),
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod multi_device_tests {
+    use super::*;
+    use crate::io::{ChunkAux, DatasetReader, VolumeWriter};
+    use crate::{BackendKind, CudaBackend};
+    use ndarray::{Axis, Slice};
+    use std::sync::{Arc, Mutex};
+
+    struct MemReader(Dataset<f32>);
+
+    impl DatasetReader for MemReader {
+        fn read_sizes(&mut self) -> Result<(usize, usize, usize, usize, usize)> {
+            let (nproj, nz, nx) = self.0.data.array.dim();
+            Ok((nproj, nz, nx, 0, 0))
+        }
+        fn read_theta(&mut self) -> Result<Vec<f32>> {
+            Ok(self.0.theta.clone())
+        }
+        fn read_all(&mut self) -> Result<Dataset<f32>> {
+            Ok(self.0.clone())
+        }
+        fn read_chunk(&mut self, row0: usize, row1: usize) -> Result<Dataset<f32>> {
+            let rows = self
+                .0
+                .data
+                .array
+                .slice_axis(Axis(1), Slice::from(row0..row1));
+            Ok(Dataset {
+                data: Tomo::new(rows.to_owned(), Layout::Projection),
+                flat: None,
+                dark: None,
+                theta: self.0.theta.clone(),
+            })
+        }
+        fn read_chunk_into(
+            &mut self,
+            row0: usize,
+            row1: usize,
+            out: &mut [f32],
+        ) -> Result<ChunkAux> {
+            let rows = self
+                .0
+                .data
+                .array
+                .slice_axis(Axis(1), Slice::from(row0..row1));
+            for (o, v) in out.iter_mut().zip(rows.iter()) {
+                *o = *v;
+            }
+            Ok(ChunkAux {
+                flat: None,
+                dark: None,
+                theta: self.0.theta.clone(),
+            })
+        }
+    }
+
+    struct Collect(Arc<Mutex<Array3<f32>>>);
+
+    impl VolumeWriter for Collect {
+        fn write_chunk(&mut self, vol: &Volume<f32>, start: usize, end: usize) -> Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .slice_axis_mut(Axis(0), Slice::from(start..end))
+                .assign(&vol.array);
+            Ok(())
+        }
+    }
+
+    // A streamed run over two devices reconstructs each chunk as one device
+    // does: bitwise for fbp, and for fourierrec to the atomicAdd gridding floor
+    // two runs on one device already differ by.
+    #[test]
+    fn a_streamed_run_over_two_devices_matches_one() {
+        if CudaBackend::new().is_err() || crate::cuda::selected_devices().len() < 2 {
+            eprintln!("skipping: fewer than two CUDA devices");
+            return;
+        }
+        let engine = Engine::new(BackendKind::Cuda).unwrap();
+        let (nproj, nz, nx, chunk) = (180, 40, 64, 8);
+        let data = Array3::from_shape_fn((nproj, nz, nx), |(p, z, x)| {
+            let (t, u) = (p as f32 * 0.035, x as f32 / nx as f32 - 0.5);
+            let d = u - 0.2 * t.cos() - 0.05 * (z as f32 * 0.3).sin();
+            (-(1.5 * (-d * d * 60.0).exp() + 0.3 * (-u * u * 8.0).exp())).exp()
+        });
+        let theta: Vec<f32> = (0..nproj)
+            .map(|p| p as f32 * std::f32::consts::PI / nproj as f32)
+            .collect();
+        let ds = Dataset {
+            data: Tomo::new(data, Layout::Projection),
+            flat: None,
+            dark: None,
+            theta: theta.clone(),
+        };
+        let geom = Geometry::parallel(crate::Angles(theta), nx, nz, 1.0);
+        let params = ReconParams::default();
+        let run = |devices: &str, algorithm| {
+            std::env::set_var("TOMOXIDE_CUDA_DEVICES", devices);
+            let parts = crate::cuda::device_parts(nz, chunk, nz * nx * nx * nproj, 1).len();
+            let vol = Arc::new(Mutex::new(Array3::zeros((nz, nx, nx))));
+            let (ds, out) = (ds.clone(), Arc::clone(&vol));
+            let mut steps = ReconSteps::new(chunk);
+            steps.min_part_work = 1;
+            steps
+                .run_streaming_pipelined(
+                    move || Ok(Box::new(MemReader(ds)) as Box<dyn DatasetReader>),
+                    move || Ok(Box::new(Collect(out)) as Box<dyn VolumeWriter>),
+                    &geom,
+                    algorithm,
+                    &params,
+                    &PrepOptions::default(),
+                    &engine,
+                )
+                .unwrap();
+            std::env::remove_var("TOMOXIDE_CUDA_DEVICES");
+            let vol = vol.lock().unwrap().clone();
+            (parts, vol)
+        };
+        let (one, fbp1) = run("0", Algorithm::Fbp);
+        let (two, fbp2) = run("0,1", Algorithm::Fbp);
+        assert_eq!((one, two), (1, 2));
+        assert!(fbp1
+            .iter()
+            .zip(&fbp2)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        let (_, f1) = run("0", Algorithm::Fourierrec);
+        let (_, f2) = run("0,1", Algorithm::Fourierrec);
+        let peak = f1.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let diff = f1
+            .iter()
+            .zip(&f2)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(
+            diff <= 2e-6 * peak,
+            "fourierrec max |Δ| {diff:e} of peak {peak:e}"
+        );
     }
 }
