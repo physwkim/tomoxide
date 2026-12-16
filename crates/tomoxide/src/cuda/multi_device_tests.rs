@@ -281,3 +281,19 @@ fn a_part_sees_its_device_alone() {
     });
     assert!(failed.is_err());
 }
+
+// One thread reconstructing on one device and then on another: each device
+// needs cuFFT plans of its own.
+#[test]
+fn a_thread_runs_the_fft_on_one_device_then_another() {
+    if !two_devices() {
+        return;
+    }
+    let (nproj, rows, n) = (360, 64, 64);
+    let proj = Tomo::new(frames(nproj, rows, n), Layout::Projection);
+    let geom = lamino_geom(nproj, rows, n);
+    let on0 = lamino("0", &proj, &geom, Algorithm::Fourierrec);
+    let on1 = lamino("1", &proj, &geom, Algorithm::Fourierrec);
+    let d = max_rel(&on0, &on1);
+    assert!(d <= 2e-6, "max |Δ| {d:e} of the peak");
+}
