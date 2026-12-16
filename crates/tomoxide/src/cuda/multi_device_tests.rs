@@ -392,3 +392,174 @@ fn slices_run_on_the_callers_devices_part_first() {
 fn slices_run_on_the_callers_devices_whole_first() {
     slice_devices_in_order(false);
 }
+
+/// Host memory this process has held at most since the last [`reset_peak`],
+/// and holds now, in MiB.
+fn peak_and_now_mib() -> (usize, usize) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kb = |key: &str| -> usize {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse().ok())
+            .unwrap()
+    };
+    (kb("VmHWM:") >> 10, kb("VmRSS:") >> 10)
+}
+
+fn reset_peak() {
+    std::fs::write("/proc/self/clear_refs", "5").unwrap();
+}
+
+/// What a second device may add to one device's host peak: its own
+/// `PinnedStage`, two 64 MiB slabs.
+const STAGING_MIB: usize = 128;
+
+/// The host memory `f` takes at its peak beyond what was held before it, in
+/// MiB, with every selected device's context already up.
+fn peak_of<T>(f: impl FnOnce() -> T) -> usize {
+    for dev in selected_devices() {
+        let (mut free, mut total) = (0, 0);
+        assert_eq!(unsafe { ffi::tomoxide_cuda_set_device(dev) }, 0);
+        assert_eq!(
+            unsafe { ffi::tomoxide_cuda_mem_info(&mut free, &mut total) },
+            0
+        );
+    }
+    reset_peak();
+    let (_, before) = peak_and_now_mib();
+    drop(f());
+    let (peak, _) = peak_and_now_mib();
+    peak - before
+}
+
+// Two devices take the host memory one does, but a second device's staging:
+// the band focus parts share one host copy of the frames (720 × 512² frames held on the host: 840 MiB at
+// peak on one device, 1595 on two before they did).
+#[test]
+fn band_focus_parts_share_the_host_frames() {
+    if !two_devices() {
+        return;
+    }
+    let (nproj, rows, n, nb) = (720, 512, 512, 10);
+    let z0 = (lamino_recon_height(rows, 20.0) - nb) / 2;
+    assert_eq!(
+        on("0,1", || device_parts(
+            nb,
+            1,
+            nb * n * n * nproj,
+            MIN_PART_WORK
+        ))
+        .len(),
+        2
+    );
+    let proj = frames(nproj, rows, n);
+    let theta: Vec<f32> = (0..nproj)
+        .map(|p| p as f32 * std::f32::consts::TAU / nproj as f32)
+        .collect();
+    let hold = |devices: &str| {
+        on(devices, || {
+            peak_of(|| {
+                LaminoBandFocus::new(
+                    proj.view(),
+                    &theta,
+                    FilterName::Parzen,
+                    Some(20.0),
+                    (z0, z0 + nb - 1),
+                    BandFrames::Host,
+                )
+                .unwrap()
+            })
+        })
+    };
+    let (one, two) = (hold("0"), hold("0,1"));
+    eprintln!("band focus host frames: one device {one} MiB, two {two} MiB");
+    assert!(
+        two <= one + STAGING_MIB,
+        "one device {one} MiB, two {two} MiB"
+    );
+}
+
+// Split slices write the volume in place, so two devices hold one volume, not
+// a part each and the parts joined (fourierrec of 1 GiB: 1034 MiB at peak on
+// one device, 2048 on two before).
+#[test]
+fn split_slices_write_the_volume_in_place() {
+    if !two_devices() {
+        return;
+    }
+    let (nproj, nz, n) = (360, 256, 1024);
+    assert_eq!(
+        on("0,1", || device_parts(
+            nz,
+            2,
+            nz * n * n * nproj,
+            MIN_PART_WORK
+        ))
+        .len(),
+        2
+    );
+    let sino = Tomo::new(
+        Array3::from_shape_fn((nz, nproj, n), |(z, p, x)| ((z + p + x) % 17) as f32 * 0.01),
+        Layout::Sinogram,
+    );
+    let theta = (0..nproj)
+        .map(|p| p as f32 * std::f32::consts::PI / nproj as f32)
+        .collect();
+    let geom = Geometry::parallel(Angles(theta), n, nz, 1.0);
+    for algorithm in [Algorithm::Fourierrec, Algorithm::Fbp, Algorithm::Lprec] {
+        let recon = |devices: &str| {
+            on(devices, || {
+                peak_of(|| {
+                    crate::recon::recon(
+                        &sino,
+                        &geom,
+                        algorithm,
+                        &ReconParams::default(),
+                        &CudaBackend,
+                    )
+                    .unwrap()
+                })
+            })
+        };
+        let (one, two) = (recon("0"), recon("0,1"));
+        eprintln!("{algorithm:?} 1 GiB volume: one device {one} MiB, two {two} MiB");
+        assert!(
+            two <= one + STAGING_MIB,
+            "{algorithm:?}: one device {one} MiB, two {two} MiB"
+        );
+    }
+}
+
+// Laminography fourierrec over two devices frees each host piece of p11 once
+// uploaded and keeps each device's own rows on it, so its host peak stays near
+// one device's (3000 × 256²: 217 MiB at peak on one device, 419 on two before).
+#[test]
+fn lamino_fourierrec_split_frees_p11_as_it_goes() {
+    if !two_devices() {
+        return;
+    }
+    let (nproj, rows, n) = (3000, 256, 256);
+    let rh = lamino_recon_height(rows, 20.0);
+    let work = rh * n * n * nproj;
+    assert_eq!(
+        on("0,1", || device_parts(
+            rows,
+            1,
+            work,
+            MIN_LAMINO_FOURIER_PART_WORK
+        ))
+        .len(),
+        2
+    );
+    let proj = Tomo::new(frames(nproj, rows, n), Layout::Projection);
+    let geom = lamino_geom(nproj, rows, n);
+    let one = peak_of(|| lamino("0", &proj, &geom, Algorithm::Fourierrec));
+    let two = peak_of(|| lamino("0,1", &proj, &geom, Algorithm::Fourierrec));
+    eprintln!("lamino fourierrec: one device {one} MiB, two {two} MiB");
+    assert!(
+        two <= one + STAGING_MIB,
+        "one device {one} MiB, two {two} MiB"
+    );
+}
