@@ -9925,9 +9925,9 @@ mod cuda_impl {
 
     impl crate::backend::Fft for CudaBackend {
         /// Fan the per-slice loop across the selected GPUs (and host cores).
-        /// Slices are partitioned into one contiguous chunk per device; each
-        /// chunk runs on that device's `slice_pool` — a pinned pool sized to the
-        /// device's in-flight cap — all devices concurrently.
+        /// Slices are partitioned into one contiguous part per device by the
+        /// device rule; each part runs on that device's `slice_pool` — a pinned
+        /// pool sized to the device's in-flight cap — all devices concurrently.
         ///
         /// Bit-identical regardless of device count: each slice's cuFFT uses a
         /// fixed per-slice batch (independent of how slices are spread), and the
@@ -9942,64 +9942,34 @@ mod cuda_impl {
             out: &mut Array3<f32>,
             f: &(dyn Fn(usize, ArrayViewMut2<f32>) -> Result<()> + Sync),
         ) -> Result<()> {
-            let devices = selected_devices();
-            let d = devices.len();
             let n = out.shape()[1]; // square recon grid width, before `out` is borrowed
-            let slabs: Vec<ArrayViewMut2<f32>> = out.axis_iter_mut(Axis(0)).collect();
-            let nz = slabs.len();
-
-            // Single device: run on a pinned pool sized to `max_inflight`, so the
-            // in-flight slice count == worker count == persistent cuFFT plan count
-            // (see `slice_pool` / `max_inflight`). Total VRAM (queried on a pinned
-            // worker) gives a stable cap that does not collapse once plans cache.
-            if d <= 1 {
-                let pool = device_slice_pool(*devices.first().unwrap_or(&0), 1, n)?;
-                return pool.install(move || {
-                    slabs
+                                    // The device rule without a minimum: a slice's cost is its caller's
+                                    // (gridrec, lprec, phase), not known here.
+            let parts = super::split_parts(&selected_devices(), out.shape()[0], 1, usize::MAX, 1);
+            let mut slabs = out.axis_iter_mut(Axis(0));
+            let chunks: Vec<Mutex<Vec<ArrayViewMut2<f32>>>> = parts
+                .iter()
+                .map(|p| Mutex::new(slabs.by_ref().take(p.len).collect()))
+                .collect();
+            super::on_parts(&parts, &CancelToken::new(), |p| {
+                let i = parts.iter().position(|q| q.start == p.start).unwrap_or(0);
+                let chunk = std::mem::take(
+                    &mut *chunks[i]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                // A pinned pool sized to the device's `max_inflight`, so the
+                // in-flight slice count == worker count == persistent cuFFT plan
+                // count (see `slice_pool` / `max_inflight`).
+                let pool = device_slice_pool(p.dev, parts.len(), n)?;
+                pool.install(|| {
+                    chunk
                         .into_par_iter()
                         .enumerate()
-                        .try_for_each(|(row, slab)| f(row, slab))
-                });
-            }
-
-            // Multi-GPU: contiguous chunks (sizes differ by ≤1), one per device.
-            let base = nz / d;
-            let rem = nz % d;
-            let mut chunks: Vec<(usize, Vec<ArrayViewMut2<f32>>)> = Vec::with_capacity(d);
-            let mut remaining = slabs;
-            let mut offset = 0;
-            for i in 0..d {
-                let len = base + if i < rem { 1 } else { 0 };
-                let tail = remaining.split_off(len);
-                chunks.push((offset, remaining));
-                remaining = tail;
-                offset += len;
-            }
-
-            std::thread::scope(|scope| -> Result<()> {
-                let handles: Vec<_> = chunks
-                    .into_iter()
-                    .zip(devices.iter())
-                    .map(|((off, chunk), &dev)| {
-                        scope.spawn(move || -> Result<()> {
-                            // This device's per-slice pool, sized to its in-flight
-                            // cap as on one device, so plan-count == cap.
-                            let spool = device_slice_pool(dev, d, n)?;
-                            spool.install(|| {
-                                chunk
-                                    .into_par_iter()
-                                    .enumerate()
-                                    .try_for_each(|(i, slab)| f(off + i, slab))
-                            })
-                        })
-                    })
-                    .collect();
-                for h in handles {
-                    h.join()
-                        .map_err(|_| Error::Backend("cuda slice worker panicked".into()))??;
-                }
-                Ok(())
+                        .try_for_each(|(i, slab)| f(p.start + i, slab))
+                })
             })
+            .map(drop)
         }
 
         fn fft_1d(
