@@ -521,14 +521,13 @@ impl ReconSteps {
         // slice count to the writer thread so it can `reserve` before chunk 0
         // (H5/Zarr pre-size their container; TIFF's no-op ignores it).
         let (nz_tx, nz_rx) = std::sync::mpsc::sync_channel::<usize>(1);
-        // Pinned-buffer recycle channel (raw mode only): the reader fills a
-        // staging buffer pulled from here and a compute worker returns it after
-        // upload, so the page-locked buffers are allocated ONCE — a fresh
-        // `cudaHostAlloc` per chunk would cost more than the staging copy it
-        // saves. `PIPELINE_DEPTH` per part plus one keeps the reader a full depth
-        // ahead of every worker while one buffer is in flight.
-        let (free_tx, free_rx) = std::sync::mpsc::channel::<Box<dyn crate::backend::HostBuffer>>();
-        let free_tx_reader = free_tx.clone();
+        // Pinned-buffer pool (raw mode only): the reader fills a staging buffer
+        // pulled from here, and the buffer comes back when whoever holds it last
+        // drops it (`Pooled`), so the page-locked buffers are allocated ONCE — a
+        // fresh `cudaHostAlloc` per chunk would cost more than the staging copy
+        // it saves. `PIPELINE_DEPTH` per part plus one keeps the reader a full
+        // depth ahead of every worker while one buffer is in flight.
+        let (pool_tx, pool_rx) = std::sync::mpsc::channel::<Box<dyn crate::backend::HostBuffer>>();
         // Output-volume recycle pool: the writer hands each spent volume's
         // backing `Vec<f32>` back for the compute workers, which feed one per
         // chunk to their reconstructor (`give_reuse_buffer`) so the device→host
@@ -586,17 +585,9 @@ impl ReconSteps {
                     // and recycled for the whole run.
                     let max_len = nproj * chunk.min(nz.max(1)) * nx;
                     for _ in 0..parts.len() * PIPELINE_DEPTH + 1 {
-                        if free_tx_reader
-                            .send(backend.alloc_host_buffer(max_len))
-                            .is_err()
-                        {
-                            return Ok(());
-                        }
+                        let _ = pool_tx.send(backend.alloc_host_buffer(max_len));
                     }
                 }
-                // Only compute returns buffers now, so a wait for one ends when
-                // compute does.
-                drop(free_tx_reader);
                 // Chunk `i` of every part in turn, so each worker is fed.
                 let rounds = parts
                     .iter()
@@ -616,12 +607,21 @@ impl ReconSteps {
                         let msg = if raw_mode {
                             let rows = r1 - r0;
                             let need = nproj * rows * nx;
-                            // Recycle a pinned buffer (blocks until compute returns one).
-                            let Ok(mut buf) = free_rx.recv() else {
-                                return Ok(()); // compute hung up
+                            // Recycle a pinned buffer: every one in use is in a
+                            // worker's hands or queue, and comes back when it
+                            // is consumed or dropped.
+                            let Ok(buf) = pool_rx.recv() else {
+                                return Ok(());
                             };
-                            let aux =
-                                reader.read_chunk_into(r0, r1, &mut buf.as_mut_slice()[..need])?;
+                            let mut buf = Pooled {
+                                buf: Some(buf),
+                                pool: pool_tx.clone(),
+                            };
+                            let aux = reader.read_chunk_into(
+                                r0,
+                                r1,
+                                &mut buf.get_mut().as_mut_slice()[..need],
+                            )?;
                             ChunkMsg::Raw {
                                 data: buf,
                                 dims: (nproj, rows, nx),
@@ -670,8 +670,7 @@ impl ReconSteps {
 
             // Compute: one worker per part, each on its part's device (the
             // backend lives here). The workers' `write_tx` clones and this one
-            // drop when they end, terminating the writer thread; `free_tx`
-            // clones return spent pinned buffers to the reader's pool.
+            // drop when they end, terminating the writer thread.
             let compute = match plan_rx.recv() {
                 // The reader died before planning; its join below owns the error.
                 Err(_) => Ok(()),
@@ -691,7 +690,6 @@ impl ReconSteps {
                         compute_chunks(
                             rx,
                             write_tx.clone(),
-                            free_tx.clone(),
                             spent,
                             &self.cancel,
                             backend,
@@ -708,7 +706,6 @@ impl ReconSteps {
                 }
             };
             drop(write_tx);
-            drop(free_tx);
 
             // Join I/O threads, then surface the first error in causal order:
             // a reader error truncates the stream (compute ends Ok) so it must be
@@ -717,6 +714,31 @@ impl ReconSteps {
             let write_res = writer_handle.join().expect("writer thread panicked");
             compute.and(read_res).and(write_res)
         })
+    }
+}
+
+/// A staging buffer of the reader's pool, back in the pool when dropped: after
+/// its chunk's upload, or unread when a failed worker drops its queue.
+struct Pooled {
+    buf: Option<Box<dyn crate::backend::HostBuffer>>,
+    pool: std::sync::mpsc::Sender<Box<dyn crate::backend::HostBuffer>>,
+}
+
+impl Pooled {
+    fn get(&self) -> &dyn crate::backend::HostBuffer {
+        self.buf.as_deref().expect("held until dropped")
+    }
+
+    fn get_mut(&mut self) -> &mut dyn crate::backend::HostBuffer {
+        self.buf.as_deref_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let _ = self.pool.send(buf);
+        }
     }
 }
 
@@ -733,7 +755,7 @@ enum ChunkMsg {
     /// Raw projection chunk `[nproj, rows, nx]` in a staging buffer, plus the
     /// chunk's flat/dark frames and angles.
     Raw {
-        data: Box<dyn crate::backend::HostBuffer>,
+        data: Pooled,
         dims: (usize, usize, usize),
         flat: Option<Frames<f32>>,
         dark: Option<Frames<f32>>,
@@ -747,7 +769,6 @@ enum ChunkMsg {
 fn compute_chunks(
     read_rx: std::sync::mpsc::Receiver<(usize, usize, ChunkMsg)>,
     write_tx: std::sync::mpsc::SyncSender<(usize, usize, Volume<f32>)>,
-    free_tx: std::sync::mpsc::Sender<Box<dyn crate::backend::HostBuffer>>,
     spent: &std::sync::Mutex<Vec<Vec<f32>>>,
     cancel: &CancelToken,
     backend: &dyn crate::backend::Backend,
@@ -788,7 +809,7 @@ fn compute_chunks(
                 let vol = raw_chunk_to_volume(
                     &mut recon,
                     backend,
-                    data.as_ref(),
+                    data.get(),
                     dims,
                     flat,
                     dark,
@@ -799,10 +820,9 @@ fn compute_chunks(
                     params,
                     prep,
                 )?;
-                // Return the pinned buffer to the reader's pool for reuse (the H2D
-                // inside `reconstruct_chunk_raw` is synchronous, so it is already
-                // free). Ignore a send error: a finished reader just drops it.
-                let _ = free_tx.send(data);
+                // The H2D inside `reconstruct_chunk_raw` is synchronous, so the
+                // buffer is free to go back to the pool now.
+                drop(data);
                 vol
             }
             ChunkMsg::Host(ds) => chunk_to_volume(
@@ -1181,5 +1201,174 @@ mod multi_device_tests {
             diff <= 2e-6 * peak,
             "fourierrec max |Δ| {diff:e} of peak {peak:e}"
         );
+    }
+
+    /// A CUDA-like backend whose streamed reconstruction of the chunk starting at
+    /// row `r0` (read by [`RowReader`] as its value) takes 400 ms below row
+    /// `slow_below` and fails at the rows in `fail`.
+    struct Faulty {
+        slow_below: usize,
+        fail: Vec<usize>,
+    }
+
+    impl crate::backend::Backend for Faulty {
+        fn name(&self) -> &'static str {
+            "cuda"
+        }
+        fn device(&self) -> crate::backend::DeviceKind {
+            crate::backend::DeviceKind::Cuda
+        }
+        fn supports(&self, _: crate::dtype::Dtype) -> bool {
+            true
+        }
+        fn analytic_reconstruct(&self) -> Option<&dyn crate::backend::AnalyticReconstruct> {
+            Some(self)
+        }
+        fn wants_raw_chunks(&self) -> bool {
+            true
+        }
+    }
+
+    impl crate::backend::AnalyticReconstruct for Faulty {
+        fn reconstruct(
+            &self,
+            _: &Tomo<f32>,
+            _: &Geometry,
+            _: Algorithm,
+            _: &ReconParams,
+        ) -> Result<Volume<f32>> {
+            Err(crate::error::Error::Backend(
+                "whole-volume path unused".into(),
+            ))
+        }
+        fn streaming(
+            &self,
+            _: Algorithm,
+            _: &ReconParams,
+            _: &Geometry,
+            _: usize,
+            _: usize,
+        ) -> Result<Option<Box<dyn crate::backend::StreamingAnalytic>>> {
+            Ok(Some(Box::new(FaultyStream {
+                slow_below: self.slow_below,
+                fail: self.fail.clone(),
+            })))
+        }
+    }
+
+    struct FaultyStream {
+        slow_below: usize,
+        fail: Vec<usize>,
+    }
+
+    impl crate::backend::StreamingAnalytic for FaultyStream {
+        fn reconstruct_chunk(&mut self, _: &Tomo<f32>, _: &Geometry) -> Result<Volume<f32>> {
+            Err(crate::error::Error::Backend("host path unused".into()))
+        }
+        fn reconstruct_chunk_raw(
+            &mut self,
+            data: &[f32],
+            (_, rows, nx): (usize, usize, usize),
+            _: Option<&Frames<f32>>,
+            _: Option<&Frames<f32>>,
+            _: &Geometry,
+            _: StripeMethod,
+        ) -> Result<Option<Volume<f32>>> {
+            let r0 = data[0] as usize;
+            if r0 < self.slow_below {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }
+            if self.fail.contains(&r0) {
+                return Err(crate::error::Error::Backend(format!(
+                    "chunk at row {r0} fails"
+                )));
+            }
+            Ok(Some(Volume::new(Array3::zeros((rows, nx, nx)))))
+        }
+    }
+
+    /// `nz` rows of `nproj` × `nx` frames whose every value is the row a chunk
+    /// starts at.
+    struct RowReader {
+        nproj: usize,
+        nz: usize,
+        nx: usize,
+    }
+
+    impl DatasetReader for RowReader {
+        fn read_sizes(&mut self) -> Result<(usize, usize, usize, usize, usize)> {
+            Ok((self.nproj, self.nz, self.nx, 0, 0))
+        }
+        fn read_theta(&mut self) -> Result<Vec<f32>> {
+            Ok(vec![0.0; self.nproj])
+        }
+        fn read_all(&mut self) -> Result<Dataset<f32>> {
+            Err(crate::error::Error::Io("chunked reads only".into()))
+        }
+        fn read_chunk_into(&mut self, row0: usize, _: usize, out: &mut [f32]) -> Result<ChunkAux> {
+            out.fill(row0 as f32);
+            Ok(ChunkAux {
+                flat: None,
+                dark: None,
+                theta: vec![0.0; self.nproj],
+            })
+        }
+    }
+
+    /// A streamed run over `devices` with the rows `fail` failing, or `None`
+    /// if it has not returned after 30 s.
+    fn streamed_with_failures(
+        devices: &str,
+        nz: usize,
+        slow_below: usize,
+        fail: &[usize],
+    ) -> Option<Result<()>> {
+        let (nproj, nx, chunk) = (4, 8, 8);
+        let fail = fail.to_vec();
+        std::env::set_var("TOMOXIDE_CUDA_DEVICES", devices);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let engine = Engine::from_backend(Box::new(Faulty { slow_below, fail }));
+            let geom = Geometry::parallel(crate::Angles(vec![0.0; nproj]), nx, nz, 1.0);
+            let mut steps = ReconSteps::new(chunk);
+            steps.min_part_work = 1;
+            let vol = Arc::new(Mutex::new(Array3::zeros((nz, nx, nx))));
+            let r = steps.run_streaming_pipelined(
+                move || Ok(Box::new(RowReader { nproj, nz, nx }) as Box<dyn DatasetReader>),
+                move || Ok(Box::new(Collect(vol)) as Box<dyn VolumeWriter>),
+                &geom,
+                Algorithm::Fbp,
+                &ReconParams::default(),
+                &PrepOptions::default(),
+                &engine,
+            );
+            let _ = tx.send(r);
+        });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(30)).ok();
+        std::env::remove_var("TOMOXIDE_CUDA_DEVICES");
+        r
+    }
+
+    // Four parts of 24 rows: the first three are slow and fail on their first
+    // chunk, holding every page-locked buffer the reader has, while the fourth
+    // waits for its next chunk. The run still ends, with their error.
+    #[test]
+    fn a_streamed_run_ends_when_its_parts_fail() {
+        if CudaBackend::new().is_err() || crate::cuda::selected_devices().len() < 2 {
+            eprintln!("skipping: fewer than two CUDA devices");
+            return;
+        }
+        for (devices, nz, fail) in [
+            ("0,1,0,1", 96, vec![0, 24, 48]),
+            ("0,1,0,1", 96, vec![72]),
+            ("0,1", 48, vec![0]),
+            ("0,1,0", 72, vec![0, 24]),
+        ] {
+            let r = streamed_with_failures(devices, nz, 72, &fail);
+            let r =
+                r.unwrap_or_else(|| panic!("{devices}, rows {fail:?} failing: no return in 30 s"));
+            let e = r.expect_err("a failing part fails the run");
+            assert!(e.to_string().contains("fails"), "{devices}: {e}");
+        }
     }
 }

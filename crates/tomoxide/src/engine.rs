@@ -40,6 +40,12 @@ impl Engine {
         Box::new(CpuBackend::new())
     }
 
+    /// An engine over `backend` as given.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn from_backend(backend: Box<dyn Backend>) -> Self {
+        Engine { backend }
+    }
+
     /// The selected backend.
     pub fn backend(&self) -> &dyn Backend {
         self.backend.as_ref()
