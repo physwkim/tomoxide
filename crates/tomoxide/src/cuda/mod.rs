@@ -91,12 +91,12 @@ impl LamNorm {
 /// Name of the active CUDA device (e.g. `"NVIDIA RTX 5000 Ada Generation"`),
 /// or `None` without the `cuda` feature or when the query fails. Used to key the
 /// chunk-tuning cache so a chunk tuned on one GPU is not reused on another model.
-/// CUDA device indices a CUDA reconstruction will use, in order. Mirrors the
-/// internal selection: `TOMOXIDE_CUDA_DEVICES` (comma-separated indices) when set
-/// and non-empty, else all visible devices; an empty/invalid override falls back
-/// to `[0]`. Inside one device's part of a split job it is that device alone.
-/// Returns `[]` without the `cuda` feature. The multi-GPU `recon` orchestrator
-/// fans one z-shard process per returned index.
+/// CUDA device indices a CUDA reconstruction will use, in order: those of this
+/// thread's [`DeviceScope`], else `TOMOXIDE_CUDA_DEVICES` (comma-separated
+/// indices) when set and non-empty, else all visible devices; an empty/invalid
+/// override falls back to `[0]`. Inside one device's part of a split job it is
+/// that device alone. Returns `[]` without the `cuda` feature. The multi-GPU
+/// `recon` orchestrator fans one z-shard process per returned index.
 pub fn selected_devices() -> Vec<i32> {
     #[cfg(not(feature = "cuda"))]
     {
@@ -105,6 +105,55 @@ pub fn selected_devices() -> Vec<i32> {
     #[cfg(feature = "cuda")]
     {
         cuda_impl::selected_devices()
+    }
+}
+
+/// This thread's CUDA work on `devices`, in that order, until dropped: what
+/// [`selected_devices`] returns here, and in every thread tomoxide starts for
+/// the work, in place of `TOMOXIDE_CUDA_DEVICES`. The thread's current device
+/// is the first meanwhile. Scopes nest; dropping one restores the one before
+/// it and the device that was current. A process runs work on different GPUs
+/// at once by entering a scope per thread, where a process-wide setting could
+/// not change while it runs.
+pub struct DeviceScope {
+    #[cfg(feature = "cuda")]
+    _restore: cuda_impl::Restore,
+    // Thread-local: dropped on the thread that entered it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl DeviceScope {
+    /// Enter a scope of `devices`: CUDA device indices as this process counts
+    /// them, at least one, each visible. Refused without the `cuda` feature.
+    pub fn enter(devices: &[i32]) -> Result<Self> {
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = devices;
+            Err(Error::BackendUnavailable(
+                "compiled without the `cuda` feature".into(),
+            ))
+        }
+        #[cfg(feature = "cuda")]
+        {
+            Ok(DeviceScope {
+                _restore: cuda_impl::enter(devices)?,
+                _thread: std::marker::PhantomData,
+            })
+        }
+    }
+}
+
+/// The devices of the calling thread, to carry into a thread it starts for
+/// CUDA work: [`Carried::enter`] there runs that thread on them too.
+pub(crate) struct Carried(Vec<i32>);
+
+pub(crate) fn carry() -> Carried {
+    Carried(selected_devices())
+}
+
+impl Carried {
+    pub(crate) fn enter(&self) -> Result<DeviceScope> {
+        DeviceScope::enter(&self.0)
     }
 }
 
@@ -2181,7 +2230,7 @@ mod cuda_impl {
                     let barrier = &barrier;
                     let result = &result;
                     scope.spawn(move || -> Result<()> {
-                        ck(unsafe { ffi::tomoxide_cuda_set_device(dev) }, "set_device")?;
+                        let _scope = super::DeviceScope::enter(&[dev])?;
                         let len = a1 - a0;
                         let nsub = nz * len * ncols;
                         let sbytes = nsub * std::mem::size_of::<f32>();
@@ -9717,24 +9766,39 @@ mod cuda_impl {
     }
 
     thread_local! {
-        /// The device this thread's part of a split job runs on.
-        static PINNED: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+        /// The devices of this thread's innermost [`super::DeviceScope`].
+        static SCOPE: RefCell<Option<Vec<i32>>> = const { RefCell::new(None) };
     }
 
-    /// [`PINNED`] to `dev` and the thread on it, until dropped.
-    struct Pin(Option<i32>);
+    /// The scope a [`super::DeviceScope`] replaced, back when dropped.
+    pub(crate) struct Restore(Option<Vec<i32>>);
 
-    impl Pin {
-        fn new(dev: i32) -> Result<Self> {
-            let pin = Pin(PINNED.replace(Some(dev)));
-            ck(unsafe { ffi::tomoxide_cuda_set_device(dev) }, "set_device")?;
-            Ok(pin)
+    pub(super) fn enter(devices: &[i32]) -> Result<Restore> {
+        let count = unsafe { ffi::tomoxide_cuda_device_count() }.max(0);
+        let Some(&first) = devices.first() else {
+            return Err(Error::InvalidParam("a device scope names no device".into()));
+        };
+        if let Some(d) = devices.iter().find(|&&d| d < 0 || d >= count) {
+            return Err(Error::InvalidParam(format!(
+                "CUDA device {d}: this process sees {count}"
+            )));
         }
+        ck(
+            unsafe { ffi::tomoxide_cuda_set_device(first) },
+            "set_device",
+        )?;
+        Ok(Restore(SCOPE.with(|s| s.replace(Some(devices.to_vec())))))
     }
 
-    impl Drop for Pin {
+    impl Drop for Restore {
         fn drop(&mut self) {
-            PINNED.set(self.0);
+            let outer = self.0.take();
+            // Outside every scope the current device stays: making another
+            // current would create a context on a device the work never used.
+            if let Some(&dev) = outer.as_ref().and_then(|d| d.first()) {
+                let _ = unsafe { ffi::tomoxide_cuda_set_device(dev) };
+            }
+            SCOPE.with(|s| *s.borrow_mut() = outer);
         }
     }
 
@@ -9744,7 +9808,7 @@ mod cuda_impl {
         f: impl Fn(super::DevicePart) -> Result<T> + Sync,
     ) -> Vec<Result<T>> {
         let run = |p: super::DevicePart| -> Result<T> {
-            let _pin = Pin::new(p.dev)?;
+            let _scope = super::DeviceScope::enter(&[p.dev])?;
             f(p)
         };
         let Some((&first, rest)) = parts.split_first() else {
@@ -9775,15 +9839,16 @@ mod cuda_impl {
         })
     }
 
-    /// Devices to spread the per-slice loop over. Default is **all** visible
-    /// devices (multi-GPU); `TOMOXIDE_CUDA_DEVICES` overrides with a
-    /// comma-separated index list — e.g. `0` pins a single GPU, `0,2` uses two.
-    /// Out-of-range / unparsable entries are dropped; an empty result falls back
-    /// to device 0. A thread running one device's part of a split job
-    /// ([`on_parts`]) sees that device alone.
+    /// Devices to spread the per-slice loop over: this thread's
+    /// [`super::DeviceScope`]'s, else **all** visible devices (multi-GPU);
+    /// `TOMOXIDE_CUDA_DEVICES` overrides the default with a comma-separated
+    /// index list — e.g. `0` pins a single GPU, `0,2` uses two. Out-of-range /
+    /// unparsable entries are dropped; an empty result falls back to device 0.
+    /// A thread running one device's part of a split job ([`on_parts`]) sees
+    /// that device alone.
     pub(super) fn selected_devices() -> Vec<i32> {
-        if let Some(dev) = PINNED.get() {
-            return vec![dev];
+        if let Some(devices) = SCOPE.with(|s| s.borrow().clone()) {
+            return devices;
         }
         let count = unsafe { ffi::tomoxide_cuda_device_count() }.max(0);
         if let Ok(s) = std::env::var("TOMOXIDE_CUDA_DEVICES") {
@@ -9950,7 +10015,7 @@ mod cuda_impl {
             .unwrap_or(1);
         let threads = (cores / devices.max(1)).max(1);
         let total = {
-            let _pin = Pin::new(dev)?;
+            let _scope = super::DeviceScope::enter(&[dev])?;
             device_total_bytes()
         };
         Ok(slice_pool(dev, max_inflight(n, total, threads)))
@@ -9982,8 +10047,12 @@ mod cuda_impl {
                 .num_threads(nthreads.max(1))
                 .start_handler(move |_| {
                     // A start handler cannot return an error and `device` is in
-                    // range; a refused bind leaves the worker on device 0.
-                    let _ = unsafe { ffi::tomoxide_cuda_set_device(device) };
+                    // range; a refused bind leaves the worker on device 0. The
+                    // worker serves `device` alone for life: its scope is never
+                    // dropped.
+                    if let Ok(scope) = super::DeviceScope::enter(&[device]) {
+                        std::mem::forget(scope);
+                    }
                 })
                 .build()
                 .expect("build cuda slice pool"),

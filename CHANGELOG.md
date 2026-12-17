@@ -19,6 +19,11 @@ All notable changes to this project are documented here. The format is based on
   4.3 → 1.2 s at 2048² and of lprec 3.6 → 2.8 s at 1024²; laminography
   fourierrec gained on two RTX 5090s (19.8 → 12.5 s, 3600 projections, 1024
   wide) but not on these (`docs/PERFORMANCE.md`).
+- **`cuda::DeviceScope` selects the CUDA devices a thread's work runs on,
+  outranking `TOMOXIDE_CUDA_DEVICES`.** Scopes nest, the first device becomes
+  current, and the threads tomoxide starts for the work inherit the scope, so
+  one process can run work on different GPUs; the variable is still read per
+  call but cannot change while a process runs.
 
 ### Changed
 

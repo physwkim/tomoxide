@@ -100,7 +100,9 @@ What this means in practice:
   (and splitting host cores across pools) makes 4-GPU tie or lose to 1-GPU.
   Multi-GPU also scales with depth `nz` (deeper stacks = more slices to
   spread). Select GPUs with `TOMOXIDE_CUDA_DEVICES` (comma-separated indices;
-  unset = all visible, the default).
+  unset = all visible, the default), or in a program per thread with
+  `tomoxide::cuda::DeviceScope`, which the threads tomoxide starts for the work
+  inherit and which outranks the variable.
 
 The exact numbers are hardware-specific — a weaker CPU or a single faster GPU
 shifts each crossover — but the structural reasons (fused vs host-gather bound;
