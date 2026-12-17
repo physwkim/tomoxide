@@ -171,7 +171,9 @@ tomoxide --backend cuda tune_chunk scan.h5 --algorithm fourierrec --dtype float1
 # A later recon then auto-applies the cached chunk (see the -v log line).
 
 # Multi-GPU: recon auto-fans one z-shard subprocess per selected GPU for CUDA
-# TIFF jobs at width ≥ 2048. Restrict the device set with TOMOXIDE_CUDA_DEVICES:
+# TIFF jobs at width ≥ 2048; other jobs split their rows (laminography
+# fourierrec its stages) over the selected GPUs in one process when each GPU
+# gets enough work. Restrict the device set with TOMOXIDE_CUDA_DEVICES:
 TOMOXIDE_CUDA_DEVICES=0,1,2,3 tomoxide --backend cuda recon scan.h5 --algorithm fbp
 
 # Laminography (tilted rotation axis), CUDA fbp/linerec:

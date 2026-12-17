@@ -37,6 +37,8 @@ int tomoxide_cuda_device_count() {
 }
 // Bind the calling host thread to a device (for multi-GPU pools). 0 on success.
 int tomoxide_cuda_set_device(int dev) { return (int) cudaSetDevice(dev); }
+// The calling thread's current device into `*dev`. 0 on success.
+int tomoxide_cuda_get_device(int* dev) { return (int) cudaGetDevice(dev); }
 // Name of the current device, copied (NUL-terminated) into `buf` of capacity
 // `len`. 0 on success; non-zero cudaError_t otherwise. Used to key the chunk
 // cache so a tuning measured on one GPU is not reused on a different model.
@@ -70,6 +72,13 @@ int tomoxide_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes) {
 // Device→device async on `stream` (null = per-thread default). 0 on success.
 int tomoxide_cuda_memcpy_d2d_async(void* dst, const void* src, size_t bytes, void* stream) {
   return (int) cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+}
+// Device→device async copy of `height` rows of `width` bytes, `spitch`/`dpitch`
+// bytes apart, on `stream` (null = per-thread default). 0 on success.
+int tomoxide_cuda_memcpy2d_d2d_async(void* dst, size_t dpitch, const void* src, size_t spitch,
+                                     size_t width, size_t height, void* stream) {
+  return (int) cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height,
+                                 cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
 }
 int tomoxide_cuda_memset(void* p, int value, size_t bytes) {
   return (int) cudaMemset(p, value, bytes);

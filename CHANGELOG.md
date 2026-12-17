@@ -6,6 +6,20 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Fourierrec (parallel beam and laminography), lprec,
+  `cuda::LaminoBandFocus` and the CLI's streamed path split their output over
+  every selected CUDA device, by one rule (`cuda::device_parts`).** A job
+  takes contiguous near-equal parts on as many devices as each gets a measured
+  minimum of work (voxel-angle updates), else one; laminography fbp and
+  linerec divide each round of tiles by it too, so a volume in one tile
+  splits. Results stay within one device's run-to-run noise, at one device's
+  host-memory peak. On three RTX 5000 Adas, 128 slices of fourierrec took
+  4.3 → 1.2 s at 2048² and of lprec 3.6 → 2.8 s at 1024²; laminography
+  fourierrec gained on two RTX 5090s (19.8 → 12.5 s, 3600 projections, 1024
+  wide) but not on these (`docs/PERFORMANCE.md`).
+
 ### Changed
 
 - **`tomoxide-gui` now depends on `rsplot` / `rsdm` `=0.8.1`** (was `=0.5.5`)

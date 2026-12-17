@@ -8,7 +8,8 @@ and they scale very differently:
   gather/FFT/scatter all stay resident on the device (one upload, one download),
   so the GPU wins decisively. On CUDA the `recon`/`recon_steps` path streams
   these per chunk with the cuFFT plans and log-polar grids reused across chunks;
-  `Fbp`/`Linerec` additionally scale across multiple GPUs.
+  `Fbp`, `Linerec`, `Fourierrec` and `lprec` additionally split across multiple
+  GPUs.
 - **Composed FFT path — `gridrec`.** Only the per-slice FFT is offloaded
   (cuFFT); the Fourier-grid build, the gather/scatter and the Cartesian
   resampling all run on the host. This is **host-gather bound**: on a strong
@@ -34,15 +35,19 @@ over. Times in seconds; **bold** is the fastest backend for that row.
 | 1024² | 18.86  | 1.041     | **0.614** |
 | 2048² | 164.2  | 5.681     | **2.245** |
 
-`Fourierrec` (fused, single-device) — GPU wins ~4–8× at every size:
+`Fourierrec` (fused) — GPU wins ~4–8× at every size, and split over the devices
+from 256² up. Its GPU columns, and `lprec`'s below, were re-measured once it
+split: on one and three GPUs (the fourth ran other work), the median of three
+runs' medians, on a machine shared with other jobs, so one GPU's times sit above
+the earlier ones:
 
-| image | CPU | 1-GPU | 4-GPU |
+| image | CPU | 1-GPU | 3-GPU |
 |---|---|---|---|
-| 128²  | 0.103 | **0.012** | 0.012 |
-| 256²  | 0.283 | 0.063     | **0.063** |
-| 512²  | 0.761 | **0.235** | 0.237 |
-| 1024² | 3.427 | **0.666** | 0.675 |
-| 2048² | 16.59 | 3.880     | **3.878** |
+| 128²  | 0.103 | **0.013** | 0.014 |
+| 256²  | 0.283 | 0.055     | **0.029** |
+| 512²  | 0.761 | 0.244     | **0.114** |
+| 1024² | 3.427 | 0.861     | **0.403** |
+| 2048² | 16.59 | 4.295     | **1.167** |
 
 `Gridrec` (composed, host-gather bound) — 4-GPU wins at every size; 1-GPU
 trails the CPU only at 2048²:
@@ -55,45 +60,47 @@ trails the CPU only at 2048²:
 | 1024² | 6.867 | 4.965 | **4.434** |
 | 2048² | 23.00 | 28.18 | **15.88** |
 
-`lprec` and `Paganin` — after the device-resident log-polar rewrite (GPU columns
-freshly re-measured), `lprec` now wins on the GPU at **every** size, including the
-smallest. `Paganin`'s light per-projection FFT still leaves the CPU ahead at small
-sizes, with multi-GPU overtaking from 1024²:
+`lprec` and `Paganin` — after the device-resident log-polar rewrite, `lprec` wins
+on the GPU at **every** size, including the smallest (its GPU columns re-measured
+as `Fourierrec`'s). `Paganin`'s light per-projection FFT still leaves the CPU ahead
+at small sizes, with multi-GPU overtaking from 1024²:
 
-| image | lprec CPU | lprec 1-GPU | lprec 4-GPU | Paganin CPU | Paganin 1-GPU | Paganin 4-GPU |
+| image | lprec CPU | lprec 1-GPU | lprec 3-GPU | Paganin CPU | Paganin 1-GPU | Paganin 4-GPU |
 |---|---|---|---|---|---|---|
-| 128²  | 0.091 | **0.051** | 0.052 | **0.023** | 0.114 | 0.038 |
-| 256²  | 0.305 | **0.242** | 0.247 | **0.089** | 0.244 | 0.090 |
-| 512²  | 1.030 | 0.937 | **0.914** | **0.261** | 0.680 | 0.298 |
-| 1024² | 4.516 | **2.362** | 2.382 | 1.145 | 1.511 | **0.981** |
-| 2048² | 18.72 | 10.16 | **10.10** | 5.198 | 5.436 | **3.337** |
+| 128²  | 0.091 | 0.085 | **0.071** | **0.023** | 0.114 | 0.038 |
+| 256²  | 0.305 | **0.260** | 0.318 | **0.089** | 0.244 | 0.090 |
+| 512²  | 1.030 | 1.040 | **0.919** | **0.261** | 0.680 | 0.298 |
+| 1024² | 4.516 | 3.587 | **2.761** | 1.145 | 1.511 | **0.981** |
+| 2048² | 18.72 | 14.24 | **12.42** | 5.198 | 5.436 | **3.337** |
 
 What this means in practice:
 
 - **`Fbp`** — use the GPU; the CPU/GPU gap grows from ~6× at 128² to ~70× at
   2048² (CPU dense back-projection scales as `nd²`). 4-GPU is fastest from 256²
   up. Essential for large images.
-- **`Fourierrec`** — GPU, ~4–8× over the CPU at all sizes. Single-device by
-  design, so a second GPU stays within noise; a single GPU now completes 2048²
-  (4.0 s) on the oversampled Fourier grid.
+- **`Fourierrec`** — GPU, ~4–8× over the CPU at all sizes on one device. Split
+  over three, it took about half of one's time from 256² to 1024² and a quarter
+  at 2048² (4.3 → 1.2 s), where one GPU completes the oversampled Fourier grid.
 - **`Gridrec`** — host-gather bound, but the GPU still wins: 4-GPU is fastest at
   every size and 1-GPU beats the CPU except at 2048², where one device's
   host-core pool saturates on the gather and the CPU edges ahead.
 - **`lprec`** — GPU at every size after the device-resident log-polar rewrite;
-  the old per-slice-FFT overhead that lost to the CPU below 512² is gone (128²
-  0.051 s on one GPU vs 0.091 s CPU). 1-GPU and 4-GPU are within noise — the
-  log-polar path is effectively single-device on this whole-volume benchmark.
+  the old per-slice-FFT overhead that lost to the CPU below 512² is gone. Split
+  over three GPUs it gains less than `Fourierrec`: 1024² 3.6 → 2.8 s, 2048²
+  14.2 → 12.4 s, nothing at 256².
 - **`Paganin`** — CPU at small sizes, where the light per-projection FFT cannot
   amortize the GPU's per-call malloc + H2D/D2H + sync. The multi-GPU z-split
   overtakes the CPU once the work is large enough — from 1024².
 - **Multi-GPU** pays off on the z-splittable paths — `Fbp` (2048² 5.7→2.2 s),
-  `Gridrec` (28.2→15.9 s), and `Paganin` (5.4→3.3 s) — when the work is large.
-  `Fourierrec` and `lprec` are effectively single-device here (4-GPU within noise
-  of 1-GPU). At small sizes the per-device fixed cost (and splitting host cores
-  across pools) makes 4-GPU tie or lose to 1-GPU. Multi-GPU also scales with depth
-  `nz` (deeper stacks = more slices to spread). Select GPUs with
-  `TOMOXIDE_CUDA_DEVICES` (comma-separated indices; unset = all visible, the
-  default).
+  `Gridrec` (28.2→15.9 s), `Paganin` (5.4→3.3 s), and on three GPUs
+  `Fourierrec` (4.3→1.2 s) and `lprec` (14.2→12.4 s) — when the work is large.
+  Laminography `Fourierrec` splits too, but through the CLI a 1800-projection
+  1024² scan at 44° took ~20 s on one to three of these GPUs, and at 2048² it
+  runs its host path on one device. At small sizes the per-device fixed cost
+  (and splitting host cores across pools) makes 4-GPU tie or lose to 1-GPU.
+  Multi-GPU also scales with depth `nz` (deeper stacks = more slices to
+  spread). Select GPUs with `TOMOXIDE_CUDA_DEVICES` (comma-separated indices;
+  unset = all visible, the default).
 
 The exact numbers are hardware-specific — a weaker CPU or a single faster GPU
 shifts each crossover — but the structural reasons (fused vs host-gather bound;
@@ -190,9 +197,10 @@ What this means:
   (vs tomocupy 15.9 s), `fourierrec` 9.3→4.9 s (vs 10.6 s), `lprec` 11.6→9.4 s
   (vs 10.8 s) — all now tomoxide wins, bit-identical to the single-GPU output
   (`fourierrec` Pearson 1.0, atomicAdd floor). Below nx=2048 the extra CUDA-init
-  per shard process outweighs the split, so multi-GPU stays on the single-GPU
-  streaming path (still ahead of tomocupy, whose 4-process Python startup is
-  heavier).
+  per shard process outweighs the split, so `recon` streams in one process
+  (still ahead of tomocupy, whose 4-process Python startup is heavier), which
+  divides its rows over the GPUs only when each gets enough work; a 1800 × 1024²
+  scan took ~6.5 s (`fbp`) and ~6.9 s (`fourierrec`) on one to three GPUs.
 - **fp16.** tomoxide wins both algorithms at every size on 1- and 4-GPU through
   2048². `fourierrec` fp16 used to be the exception (9.8 s at 2048², slower than
   its own fp32) because its half-precision path fell back to the per-chunk

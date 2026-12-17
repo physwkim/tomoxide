@@ -14,8 +14,8 @@
 // Concurrency: `Fft::for_each_slice` fans the per-slice recon loop across host
 // threads (one device-pinned pool per selected GPU). Two structural changes make
 // that fast and safe:
-//   * a THREAD-LOCAL cuFFT plan cache keyed by (rank, dims, batch) — plans are
-//     created once per worker thread and reused, instead of `cufftPlanMany` +
+//   * a THREAD-LOCAL cuFFT plan cache keyed by device and (rank, dims, batch) —
+//     plans are created once per worker thread and device and reused, instead of `cufftPlanMany` +
 //     `cufftDestroy` on every call (the dominant per-slice cost). Thread-local
 //     ⇒ no locking and each plan lives on the device its worker is pinned to.
 //   * every transform binds its plan and scale kernel to `cudaStreamPerThread`
@@ -34,7 +34,7 @@
 // power-of-two plan of the same batch wants none. Keying the cache on `batch`
 // then makes a merely ragged tail chunk mint a second full-size plan and double
 // that cost. So auto-allocation is disabled and every plan is pointed at one
-// per-thread buffer grown to the largest plan seen: the cache costs
+// per-thread, per-device buffer grown to the largest plan seen: the cache costs
 // max-over-plans instead of sum-over-plans, and duplicate-shaped plans cost only
 // their handle. Sharing is safe because all of a thread's plans execute on that
 // thread's `cudaStreamPerThread` and are therefore serialized, and the buffer is
@@ -187,19 +187,31 @@ int split_batch(const PlanKey& key, int batch) {
   return sub;
 }
 
-// Per worker thread (each pinned to one GPU): its own plans, bound to its
-// per-thread default stream. No locking; never destroyed (see file header).
-thread_local std::unordered_map<PlanKey, cufftHandle, PlanKeyHash> g_plans;
+// One device's cached plans and the work area they all point at, grown to the
+// largest plan this thread has needed on that device (see file header). Plans
+// and work areas belong to the device they were made on, so a thread that moves
+// to another device starts another cache rather than reusing these.
+struct DeviceCache {
+  std::unordered_map<PlanKey, cufftHandle, PlanKeyHash> plans;
+  void* work = nullptr;
+  size_t work_bytes = 0;
+};
 
-// The one work area every plan in `g_plans` points at, grown to the largest
-// plan this thread has needed (see file header). Never freed, like the plans.
-thread_local void* g_work = nullptr;
-thread_local size_t g_work_bytes = 0;
+// Per worker thread, per device: its own plans, bound to its per-thread default
+// stream. No locking; never destroyed (see file header).
+thread_local std::unordered_map<int, DeviceCache> g_devices;
 
-// Grow the shared work area to `need` bytes and re-point every cached plan at
+// The calling thread's cache for its current device.
+DeviceCache& device_cache() {
+  int dev = 0;
+  cudaGetDevice(&dev);
+  return g_devices[dev];
+}
+
+// Grow `c`'s shared work area to `need` bytes and re-point every plan of it at
 // the new buffer. Returns 0 on success, -1 if the allocation fails.
-int grow_work_area(size_t need) {
-  if (need <= g_work_bytes) return 0;
+int grow_work_area(DeviceCache& c, size_t need) {
+  if (need <= c.work_bytes) return 0;
   void* p = nullptr;
   if (cudaMalloc(&p, need) != cudaSuccess) {
     cudaGetLastError();  // clear the sticky-free OOM so later calls see a clean slate
@@ -207,22 +219,23 @@ int grow_work_area(size_t need) {
   }
   // Plans already enqueued on this thread's stream may still be reading the old
   // buffer; drain before releasing it. Growth is rare, so the sync is not hot.
-  if (g_work) {
+  if (c.work) {
     cudaStreamSynchronize(cudaStreamPerThread);
-    cudaFree(g_work);
+    cudaFree(c.work);
   }
-  g_work = p;
-  g_work_bytes = need;
-  for (auto& kv : g_plans) {
-    if (cufftSetWorkArea(kv.second, g_work) != CUFFT_SUCCESS) return -1;
+  c.work = p;
+  c.work_bytes = need;
+  for (auto& kv : c.plans) {
+    if (cufftSetWorkArea(kv.second, c.work) != CUFFT_SUCCESS) return -1;
   }
   return 0;
 }
 
 // 0 on success (sets *out), -1 on plan creation failure.
 int get_plan(const PlanKey& key, cufftHandle* out) {
-  auto it = g_plans.find(key);
-  if (it != g_plans.end()) {
+  DeviceCache& c = device_cache();
+  auto it = c.plans.find(key);
+  if (it != c.plans.end()) {
     *out = it->second;
     return 0;
   }
@@ -243,13 +256,13 @@ int get_plan(const PlanKey& key, cufftHandle* out) {
   }
   // `need == 0` (the smooth-length Cooley-Tukey path) wants no scratch at all;
   // leave such a plan unbound rather than pointing it at a null buffer.
-  if (need > 0 && (grow_work_area(need) != 0 ||
-                   cufftSetWorkArea(plan, g_work) != CUFFT_SUCCESS)) {
+  if (need > 0 && (grow_work_area(c, need) != 0 ||
+                   cufftSetWorkArea(plan, c.work) != CUFFT_SUCCESS)) {
     cufftDestroy(plan);
     return -1;
   }
   cufftSetStream(plan, cudaStreamPerThread);
-  g_plans.emplace(key, plan);
+  c.plans.emplace(key, plan);
   *out = plan;
   return 0;
 }
@@ -386,6 +399,24 @@ int tomoxide_fft_2d_async(void* data, size_t rows, size_t cols, size_t batch, in
     run_scale(data, cnt, 1.0f / (float) (rows * cols));
   }
   return (int) cudaGetLastError();
+}
+
+// Destroy this thread's cached plans and free its work area, for a thread about
+// to exit while its device's context is alive: a short-lived worker would
+// otherwise leave them on the device until the process ends.
+int tomoxide_fft_release_thread() {
+  int cur = 0, rc = 0;
+  cudaGetDevice(&cur);
+  for (auto& dc : g_devices) {
+    cudaSetDevice(dc.first);
+    int r = (int) cudaStreamSynchronize(cudaStreamPerThread);
+    if (rc == 0) rc = r;
+    for (auto& kv : dc.second.plans) cufftDestroy(kv.second);
+    if (dc.second.work) cudaFree(dc.second.work);
+  }
+  g_devices.clear();
+  cudaSetDevice(cur);
+  return rc;
 }
 
 }  // extern "C"

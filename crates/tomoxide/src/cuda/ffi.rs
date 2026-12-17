@@ -22,6 +22,9 @@ unsafe extern "C" {
     /// Bind the calling host thread to a device (multi-GPU pools); 0 on success.
     #[must_use]
     pub fn tomoxide_cuda_set_device(dev: i32) -> i32;
+    /// `cudaGetDevice` — the calling thread's current device; 0 on success.
+    #[must_use]
+    pub fn tomoxide_cuda_get_device(dev: *mut i32) -> i32;
     /// Name of the current device, written NUL-terminated into `buf` (capacity
     /// `len` bytes); 0 on success, non-zero `cudaError_t` otherwise.
     #[must_use]
@@ -42,6 +45,18 @@ unsafe extern "C" {
         dst: *mut c_void,
         src: *const c_void,
         bytes: usize,
+        stream: *mut c_void,
+    ) -> i32;
+    /// `cudaMemcpy2DAsync` device→device: `height` rows of `width` bytes,
+    /// `spitch`/`dpitch` bytes apart, on `stream` (null = per-thread default).
+    #[must_use]
+    pub fn tomoxide_cuda_memcpy2d_d2d_async(
+        dst: *mut c_void,
+        dpitch: usize,
+        src: *const c_void,
+        spitch: usize,
+        width: usize,
+        height: usize,
         stream: *mut c_void,
     ) -> i32;
     /// `cudaMemset`; returns 0 on success.
@@ -1184,6 +1199,11 @@ unsafe extern "C" {
         batch: usize,
         inverse: i32,
     ) -> i32;
+
+    /// Destroy the calling thread's cached `tomoxide_fft_*` plans and free its
+    /// work area, after draining its stream. For a thread that is about to exit.
+    #[must_use]
+    pub fn tomoxide_fft_release_thread() -> i32;
 
     /// The sub-batch the `tomoxide_fft_*` entry points above would run
     /// `(rank, n0, n1, batch, type)` in: `batch` itself when cuFFT's scratch for
