@@ -1445,6 +1445,7 @@ mod multi_device_tests {
             eprintln!("skipping: fewer than two CUDA devices");
             return;
         }
+        crate::cuda::bring_up_devices();
         for (devices, nz, fail) in [
             ("0,1,0,1", 96, vec![0, 24, 48]),
             ("0,1,0,1", 96, vec![72]),

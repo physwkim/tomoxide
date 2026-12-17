@@ -233,6 +233,20 @@ pub(crate) fn on_parts_into(
 #[cfg(all(test, feature = "cuda"))]
 mod multi_device_tests;
 
+/// Every selected device's context up, so what a test measures after it
+/// leaves out CUDA's first touch of a device: seconds under a loaded suite.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn bring_up_devices() {
+    for dev in selected_devices() {
+        let (mut free, mut total) = (0, 0);
+        assert_eq!(unsafe { ffi::tomoxide_cuda_set_device(dev) }, 0);
+        assert_eq!(
+            unsafe { ffi::tomoxide_cuda_mem_info(&mut free, &mut total) },
+            0
+        );
+    }
+}
+
 #[cfg(test)]
 mod split_tests {
     use super::*;

@@ -303,6 +303,7 @@ fn a_failing_part_stops_the_others() {
         },
     ];
     let stop = crate::pipeline::CancelToken::new();
+    bring_up_devices();
     let start = std::time::Instant::now();
     let r: crate::error::Result<Vec<()>> = on_parts(&parts, &stop, |p| {
         if p.start == 1 {
@@ -419,14 +420,7 @@ const STAGING_MIB: usize = 128;
 /// The host memory `f` takes at its peak beyond what was held before it, in
 /// MiB, with every selected device's context already up.
 fn peak_of<T>(f: impl FnOnce() -> T) -> usize {
-    for dev in selected_devices() {
-        let (mut free, mut total) = (0, 0);
-        assert_eq!(unsafe { ffi::tomoxide_cuda_set_device(dev) }, 0);
-        assert_eq!(
-            unsafe { ffi::tomoxide_cuda_mem_info(&mut free, &mut total) },
-            0
-        );
-    }
+    bring_up_devices();
     reset_peak();
     let (_, before) = peak_and_now_mib();
     drop(f());
