@@ -560,10 +560,17 @@ impl ReconSteps {
         // (~190 ms of first-touch page-faults per chunk avoided). Circulation is
         // bounded by the volume channel depth, so it cannot grow without limit.
         let spent = std::sync::Mutex::new(Vec::<Vec<f32>>::new());
+        // The reader divides the rows over this thread's devices and pins its
+        // staging buffers on the first of them.
+        let carried = cuda.then(crate::cuda::carry);
 
         std::thread::scope(|s| {
             // Reader thread: build its own reader, stream each part's chunks.
             let reader_handle = s.spawn(move || -> Result<()> {
+                let _scope = carried
+                    .as_ref()
+                    .map(crate::cuda::Carried::enter)
+                    .transpose()?;
                 let mut reader = make_reader()?;
                 let (nproj, nz, nx, _nflat, _ndark) = reader.read_sizes()?;
                 // This shard's row range, clamped to the dataset (full volume when
@@ -1372,6 +1379,139 @@ mod multi_device_tests {
             }
             Ok(Some(Volume::new(Array3::zeros((rows, nx, nx)))))
         }
+    }
+
+    /// A CUDA-like backend that records the device current where it pins a
+    /// staging buffer and where it reconstructs a chunk, with the devices
+    /// selected there.
+    struct Seen(Arc<Mutex<Sightings>>);
+
+    /// What happened, the device current there and the devices selected.
+    type Sightings = std::collections::BTreeSet<(&'static str, i32, Vec<i32>)>;
+
+    impl Seen {
+        fn record(&self, what: &'static str) {
+            let mut dev = -1;
+            assert_eq!(
+                unsafe { crate::cuda::ffi::tomoxide_cuda_get_device(&mut dev) },
+                0
+            );
+            self.0
+                .lock()
+                .unwrap()
+                .insert((what, dev, crate::cuda::selected_devices()));
+        }
+    }
+
+    impl crate::backend::Backend for Seen {
+        fn name(&self) -> &'static str {
+            "cuda"
+        }
+        fn device(&self) -> crate::backend::DeviceKind {
+            crate::backend::DeviceKind::Cuda
+        }
+        fn supports(&self, _: crate::dtype::Dtype) -> bool {
+            true
+        }
+        fn analytic_reconstruct(&self) -> Option<&dyn crate::backend::AnalyticReconstruct> {
+            Some(self)
+        }
+        fn wants_raw_chunks(&self) -> bool {
+            true
+        }
+        fn alloc_host_buffer(&self, len: usize) -> Box<dyn crate::backend::HostBuffer> {
+            self.record("pin");
+            Box::new(crate::backend::VecHostBuffer::new(len))
+        }
+    }
+
+    impl crate::backend::AnalyticReconstruct for Seen {
+        fn reconstruct(
+            &self,
+            _: &Tomo<f32>,
+            _: &Geometry,
+            _: Algorithm,
+            _: &ReconParams,
+        ) -> Result<Volume<f32>> {
+            Err(crate::error::Error::Backend(
+                "whole-volume path unused".into(),
+            ))
+        }
+        fn streaming(
+            &self,
+            _: Algorithm,
+            _: &ReconParams,
+            _: &Geometry,
+            _: usize,
+            _: usize,
+        ) -> Result<Option<Box<dyn crate::backend::StreamingAnalytic>>> {
+            Ok(Some(Box::new(Seen(Arc::clone(&self.0)))))
+        }
+    }
+
+    impl crate::backend::StreamingAnalytic for Seen {
+        fn reconstruct_chunk(&mut self, _: &Tomo<f32>, _: &Geometry) -> Result<Volume<f32>> {
+            Err(crate::error::Error::Backend("host path unused".into()))
+        }
+        fn reconstruct_chunk_raw(
+            &mut self,
+            _: &[f32],
+            (_, rows, nx): (usize, usize, usize),
+            _: Option<&Frames<f32>>,
+            _: Option<&Frames<f32>>,
+            _: &Geometry,
+            _: StripeMethod,
+        ) -> Result<Option<Volume<f32>>> {
+            self.record("chunk");
+            Ok(Some(Volume::new(Array3::zeros((rows, nx, nx)))))
+        }
+    }
+
+    // A streamed run in a device scope plans, pins and reconstructs on the
+    // scope's devices, whatever TOMOXIDE_CUDA_DEVICES names: the reader thread
+    // plans the parts and pins the staging buffers.
+    #[test]
+    fn a_streamed_run_in_a_scope_runs_on_its_devices() {
+        if CudaBackend::new().is_err() || crate::cuda::selected_devices().len() < 2 {
+            eprintln!("skipping: fewer than two CUDA devices");
+            return;
+        }
+        let (nproj, nz, nx, chunk) = (4, 32, 8, 8);
+        let run = |devices: &[i32]| {
+            let seen = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+            let engine = Engine::from_backend(Box::new(Seen(Arc::clone(&seen))));
+            let geom = Geometry::parallel(crate::Angles(vec![0.0; nproj]), nx, nz, 1.0);
+            let mut steps = ReconSteps::new(chunk);
+            steps.min_part_work = 1;
+            let vol = Arc::new(Mutex::new(Array3::zeros((nz, nx, nx))));
+            let _scope = crate::cuda::DeviceScope::enter(devices).unwrap();
+            steps
+                .run_streaming_pipelined(
+                    move || Ok(Box::new(RowReader { nproj, nz, nx }) as Box<dyn DatasetReader>),
+                    move || Ok(Box::new(Collect(vol)) as Box<dyn VolumeWriter>),
+                    &geom,
+                    Algorithm::Fbp,
+                    &ReconParams::default(),
+                    &PrepOptions::default(),
+                    &engine,
+                )
+                .unwrap();
+            let seen = seen.lock().unwrap().clone();
+            seen
+        };
+        std::env::set_var("TOMOXIDE_CUDA_DEVICES", "0");
+        let (one, two) = (run(&[1]), run(&[1, 0]));
+        std::env::remove_var("TOMOXIDE_CUDA_DEVICES");
+        assert_eq!(one, [("chunk", 1, vec![1]), ("pin", 1, vec![1])].into());
+        assert_eq!(
+            two,
+            [
+                ("chunk", 0, vec![0]),
+                ("chunk", 1, vec![1]),
+                ("pin", 1, vec![1, 0])
+            ]
+            .into()
+        );
     }
 
     /// `nz` rows of `nproj` × `nx` frames whose every value is the row a chunk

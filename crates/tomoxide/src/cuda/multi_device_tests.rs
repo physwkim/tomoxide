@@ -557,3 +557,88 @@ fn lamino_fourierrec_split_frees_p11_as_it_goes() {
         "one device {one} MiB, two {two} MiB"
     );
 }
+
+fn current_device() -> i32 {
+    let mut dev = -1;
+    assert_eq!(unsafe { ffi::tomoxide_cuda_get_device(&mut dev) }, 0);
+    dev
+}
+
+// A scope is the thread's devices and makes its first current; dropping it
+// gives back the scope before, and outside every scope leaves the device.
+#[test]
+fn a_scope_selects_its_devices_until_dropped() {
+    if !two_devices() {
+        return;
+    }
+    let all = selected_devices();
+    let outer = DeviceScope::enter(&[1]).unwrap();
+    assert_eq!((selected_devices(), current_device()), (vec![1], 1));
+    let inner = DeviceScope::enter(&[0, 1]).unwrap();
+    assert_eq!((selected_devices(), current_device()), (vec![0, 1], 0));
+    drop(inner);
+    assert_eq!((selected_devices(), current_device()), (vec![1], 1));
+    drop(outer);
+    assert_eq!((selected_devices(), current_device()), (all, 1));
+}
+
+#[test]
+fn a_scope_names_devices_the_process_sees() {
+    if !two_devices() {
+        return;
+    }
+    let count = unsafe { ffi::tomoxide_cuda_device_count() };
+    for devices in [vec![], vec![count], vec![0, -1]] {
+        assert!(DeviceScope::enter(&devices).is_err(), "{devices:?}");
+    }
+    assert_eq!(selected_devices().len(), count as usize);
+}
+
+// A scope outranks TOMOXIDE_CUDA_DEVICES, and two threads in scopes of their
+// own run their slices on their own devices at once.
+#[test]
+fn threads_in_scopes_of_their_own_run_on_their_own_devices() {
+    if !two_devices() {
+        return;
+    }
+    let seen = on("0,1", || {
+        std::thread::scope(|s| {
+            let runs: Vec<_> = [0, 1]
+                .map(|dev| {
+                    s.spawn(move || {
+                        let _scope = DeviceScope::enter(&[dev]).unwrap();
+                        slice_devices(16)
+                    })
+                })
+                .into_iter()
+                .collect();
+            runs.into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        })
+    });
+    assert_eq!(seen, [[0].into(), [1].into()]);
+}
+
+// A slice worker serves its device alone: what it calls does not split again.
+#[test]
+fn a_slice_worker_sees_its_device_alone() {
+    if !two_devices() {
+        return;
+    }
+    let seen = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut out = Array3::zeros((16, 4, 4));
+    on("0,1", || {
+        crate::backend::Fft::for_each_slice(&CudaBackend, &mut out, &|_, _| {
+            seen.lock()
+                .unwrap()
+                .insert((current_device(), selected_devices()));
+            Ok(())
+        })
+    })
+    .unwrap();
+    assert_eq!(
+        seen.into_inner().unwrap(),
+        [(0, vec![0]), (1, vec![1])].into()
+    );
+}
