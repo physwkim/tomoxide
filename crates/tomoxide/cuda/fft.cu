@@ -46,6 +46,8 @@
 #include <cstdlib>
 #include <unordered_map>
 
+#include "cufft_drain.cuh"
+
 __global__ void cscale_ker(float* d, long long n, float f) {
   long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
@@ -158,8 +160,8 @@ PlanDesc describe(const PlanKey& k) {
 // card whose free VRAM is tighter than this assumes and so the split path can be
 // exercised at test scale (a cap in MiB forces a split without allocating the
 // gigabytes it would otherwise take to reach one). Read per call rather than
-// cached: `split_batch` runs once per transform, against which a `getenv` is
-// nothing, and a cached first-touch value would depend on which test ran first.
+// cached: a `getenv` per transform is nothing, and a cached first-touch value
+// would depend on which test ran first (the split cache is keyed on the cap).
 size_t max_plan_work_bytes() {
   if (const char* s = std::getenv("TOMOXIDE_CUFFT_MAX_WORK_MB")) {
     char* end = nullptr;
@@ -169,11 +171,11 @@ size_t max_plan_work_bytes() {
   return 512ull << 20;
 }
 
-// Largest sub-batch of `batch` whose plan scratch fits the cap. Returns `batch`
+// Largest sub-batch of `batch` whose plan scratch fits `cap`. Returns `batch`
 // unchanged whenever it already fits — which is every smooth length, so the
-// non-Bluestein consumers keep their single-call behaviour.
-int split_batch(const PlanKey& key, int batch) {
-  const size_t cap = max_plan_work_bytes();
+// non-Bluestein consumers keep their single-call behaviour. Costly (see
+// `drain_before_planning`), so transforms reach it only through `cached_split`.
+int split_batch(const PlanKey& key, int batch, size_t cap) {
   PlanDesc d = describe(key);
   int sub = batch;
   while (sub > 1) {
@@ -191,8 +193,14 @@ int split_batch(const PlanKey& key, int batch) {
 // largest plan this thread has needed on that device (see file header). Plans
 // and work areas belong to the device they were made on, so a thread that moves
 // to another device starts another cache rather than reusing these.
+struct Split {
+  size_t cap;
+  int sub;
+};
+
 struct DeviceCache {
   std::unordered_map<PlanKey, cufftHandle, PlanKeyHash> plans;
+  std::unordered_map<PlanKey, Split, PlanKeyHash> splits;
   void* work = nullptr;
   size_t work_bytes = 0;
 };
@@ -206,6 +214,19 @@ DeviceCache& device_cache() {
   int dev = 0;
   cudaGetDevice(&dev);
   return g_devices[dev];
+}
+
+// `split_batch` for a transform, estimated once per shape and cap on this
+// thread's device rather than on every call.
+int cached_split(const PlanKey& key) {
+  const size_t cap = max_plan_work_bytes();
+  DeviceCache& c = device_cache();
+  auto it = c.splits.find(key);
+  if (it != c.splits.end() && it->second.cap == cap) return it->second.sub;
+  drain_before_planning();
+  const int sub = split_batch(key, key.batch, cap);
+  c.splits[key] = Split{cap, sub};
+  return sub;
 }
 
 // Grow `c`'s shared work area to `need` bytes and re-point every plan of it at
@@ -239,6 +260,7 @@ int get_plan(const PlanKey& key, cufftHandle* out) {
     *out = it->second;
     return 0;
   }
+  drain_before_planning();
   cufftHandle plan;
   if (cufftCreate(&plan) != CUFFT_SUCCESS) return -1;
   // Must precede cufftMakePlanMany: the plan's scratch is this thread's shared
@@ -273,7 +295,7 @@ int get_plan(const PlanKey& key, cufftHandle* out) {
 // type). Returns 0, -1 if a plan cannot be made, -2 if a transform fails.
 int exec_batched(PlanKey key, void* data, int batch, int inverse) {
   const size_t item_bytes = describe(key).item_bytes;
-  int sub = split_batch(key, batch);
+  int sub = cached_split(key);
   for (int off = 0; off < batch;) {
     const int b = sub < batch - off ? sub : batch - off;
     key.batch = b;
@@ -314,7 +336,7 @@ extern "C" {
 // rather than inferred from results that would match either way.
 int tomoxide_fft_plan_split(int rank, int n0, int n1, int batch, int type) {
   PlanKey key{rank, n0, n1, batch, type};
-  return split_batch(key, batch);
+  return split_batch(key, batch, max_plan_work_bytes());
 }
 
 // In-place batched 1-D C2C FFT of `batch` transforms of length `n`.
@@ -411,6 +433,7 @@ int tomoxide_fft_release_thread() {
     cudaSetDevice(dc.first);
     int r = (int) cudaStreamSynchronize(cudaStreamPerThread);
     if (rc == 0) rc = r;
+    drain_before_planning();
     for (auto& kv : dc.second.plans) cufftDestroy(kv.second);
     if (dc.second.work) cudaFree(dc.second.work);
   }

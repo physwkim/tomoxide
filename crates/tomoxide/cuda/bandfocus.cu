@@ -15,6 +15,7 @@
 #include <math.h>
 #include <stddef.h>
 
+#include "cufft_drain.cuh"
 #include "projgeom.cuh"
 
 // prep::alignment::shift_phase's factor at frequency k of a period n for the
@@ -101,6 +102,7 @@ struct bf_mover
 
     bf_mover(int alen, int h, int w) : alen(alen), h(h), w(w)
     {
+        drain_before_planning();
         if (cufftCreate(&fwd) != CUFFT_SUCCESS)
             return;
         fwd_ok = true;
@@ -122,6 +124,7 @@ struct bf_mover
 
     ~bf_mover()
     {
+        drain_before_planning();
         if (fwd_ok)
             cufftDestroy(fwd);
         if (inv_ok)

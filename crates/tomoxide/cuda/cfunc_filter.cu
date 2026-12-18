@@ -1,5 +1,6 @@
 #include "cfunc_filter.cuh"
 #include "kernels_filter.cuh"
+#include "cufft_drain.cuh"
 #include<stdio.h>
 cfunc_filter::cfunc_filter(size_t nproj, size_t nz, size_t n)
     : nproj(nproj), nz(nz), n(n) {
@@ -10,6 +11,7 @@ cfunc_filter::cfunc_filter(size_t nproj, size_t nz, size_t n)
     // chunk into a clean failure: any failure leaves valid_ == false and the
     // factory returns null, instead of leaving an unallocated work area that
     // cufftXtExec later dereferences (SIGSEGV inside libcufft).
+    drain_before_planning();
     if (cufftCreate(&plan_filter_fwd) != CUFFT_SUCCESS) return;
     fwd_ok = true;
     if (cufftCreate(&plan_filter_inv) != CUFFT_SUCCESS) return;
@@ -51,6 +53,7 @@ cfunc_filter::~cfunc_filter() { free(); }
 
 void cfunc_filter::free() {
   if (!is_free) {
+    drain_before_planning();
     if (fwd_ok) cufftDestroy(plan_filter_fwd);
     if (inv_ok) cufftDestroy(plan_filter_inv);
     if (ge) cudaFree(ge);

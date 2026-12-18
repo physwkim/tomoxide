@@ -1,5 +1,6 @@
 #include "cfunc_fourierrec.cuh"
 #include "kernels_fourierrec.cuh"
+#include "cufft_drain.cuh"
 
 cfunc_fourierrec::cfunc_fourierrec(size_t nproj, size_t nz, size_t n, size_t theta_)
     : nproj(nproj), nz(nz), n(n) {
@@ -30,6 +31,7 @@ cfunc_fourierrec::cfunc_fourierrec(size_t nproj, size_t nz, size_t n, size_t the
     long long inembed[] = {2 * n + 2 * m, 2 * n + 2 * m};long long onembed[] = {2 * n + 2 * m, 2 * n + 2 * m};
     size_t workSize = 0;
 
+    drain_before_planning();
     if (cufftCreate(&plan2d) != CUFFT_SUCCESS) return;
     plan2d_ok = true;
     if (cufftXtMakePlanMany(plan2d,
@@ -73,6 +75,7 @@ void cfunc_fourierrec::free() {
     if (fde) cudaFree(fde);
     if (x) cudaFree(x);
     if (y) cudaFree(y);
+    drain_before_planning();
     if (plan2d_ok) cufftDestroy(plan2d);
     if (plan1d_ok) cufftDestroy(plan1d);
     is_free = true;
