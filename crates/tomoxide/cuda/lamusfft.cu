@@ -210,10 +210,14 @@ __global__ void lam_takexy2d_ker(const float* theta, float* xs, float* ys,
 }
 
 // gather2d adj: scatter each (tz,ky,kx) sample into the (x,y) grid, atomicAdd.
-// `xs`/`ys` are chunk-local `[ntheta, nky, detw]` (indexed by `i`); the input
+// `xs`/`ys` are chunk-local `[ntheta, nky, detw]`; the input
 // spectrum `g` may be a strided view of a larger `[ntheta, gdeth, detw]` buffer,
 // read at absolute depth-freq `ky0+ky` (device-resident path); the host path
-// passes `gdeth==nky, ky0==0` so `gidx==i`.
+// passes `gdeth==nky, ky0==0` so `gidx` is the `xs` index.
+//
+// Threads run ky-outermost so that those in flight together accumulate into one
+// slice's grid, which fits in L2. In tz-outermost order they spread over every
+// slice of the chunk, and the per-slice cost grew with the chunk.
 __global__ void lam_gather2d_adj_ker(const float2* g, const float* xs, const float* ys,
                                      float2* fdee, long long ntheta, int nky, int detw,
                                      int n0, int n1, int m0, int m1, float mu0, float mu1,
@@ -221,12 +225,13 @@ __global__ void lam_gather2d_adj_ker(const float2* g, const float* xs, const flo
   long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   long long total = ntheta * (long long)nky * detw;
   if (i >= total) return;
-  long long per = (long long)nky * detw;
-  int tz = (int)(i / per);
-  long long r = i - (long long)tz * per;
-  int ky = (int)(r / detw);
-  int kx = (int)(r - (long long)ky * detw);
-  float x0 = xs[i], y0 = ys[i];
+  long long per = ntheta * (long long)detw;
+  int ky = (int)(i / per);
+  long long r = i - (long long)ky * per;
+  int tz = (int)(r / detw);
+  int kx = (int)(r - (long long)tz * detw);
+  long long s = ((long long)tz * nky + ky) * detw + kx;
+  float x0 = xs[s], y0 = ys[s];
   long long gidx = (long long)tz * gdeth * detw + (long long)(ky0 + ky) * detw + kx;
   float2 g0 = g[gidx];
   int gx = 2 * n0 + 2 * m0;
