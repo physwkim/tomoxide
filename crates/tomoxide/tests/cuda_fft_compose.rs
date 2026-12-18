@@ -119,6 +119,122 @@ fn cuda_fft_split_batch_matches_unsplit() {
     assert!(d < 1e-6, "split batch changed the transform: rel {d}");
 }
 
+/// Once a shape has been run, the async transforms only enqueue: a call returns
+/// before the work already queued on the stream has run. `cufftEstimateMany`
+/// waits for the device to drain, so asking it on every call made each async
+/// call wait for the one before, and the threads of a multi-GPU split wait for
+/// each other through the driver lock it holds meanwhile.
+#[test]
+fn cuda_fft_async_returns_before_queued_work_runs() {
+    use tomoxide::cuda::ffi;
+    let Some(_cuda) = cuda_or_skip() else { return };
+    let len = 4099usize; // Bluestein, so each transform is several kernels long
+    let batch = 2048usize;
+    let calls = 32;
+    let bytes = len * batch * std::mem::size_of::<tomoxide::Complex32>();
+    let p = unsafe { ffi::tomoxide_cuda_malloc(bytes) };
+    assert!(!p.is_null(), "cudaMalloc of {bytes} bytes");
+    unsafe {
+        assert_eq!(ffi::tomoxide_cuda_memset(p, 0, bytes), 0);
+        assert_eq!(ffi::tomoxide_fft_1d(p, len, batch, 0), 0); // makes the plan
+    }
+
+    let t0 = std::time::Instant::now();
+    for _ in 0..calls {
+        assert_eq!(unsafe { ffi::tomoxide_fft_1d_async(p, len, batch, 0) }, 0);
+    }
+    let enqueue = t0.elapsed();
+    assert_eq!(unsafe { ffi::tomoxide_cuda_sync() }, 0);
+    let total = t0.elapsed();
+    unsafe { ffi::tomoxide_cuda_free(p) };
+
+    eprintln!("{calls} async fft_1d: enqueue {enqueue:?}, run {total:?}");
+    assert!(
+        enqueue * 4 < total,
+        "async calls waited for the device: enqueue {enqueue:?} of {total:?}"
+    );
+}
+
+/// cuFFT's planning calls (plan creation, size estimate, destruction) wait for
+/// all of their device's queued work while holding a lock every such call in the
+/// process takes, so planning behind a long queue on one GPU used to stall the
+/// first transform of a shape on an idle GPU. Runs `plan` on a busy GPU and
+/// requires the idle GPU's planning to finish well inside that wait.
+fn planning_on_a_busy_gpu_leaves_another_free(what: &str, plan: impl FnOnce() + Send) {
+    use std::time::{Duration, Instant};
+    use tomoxide::cuda::ffi;
+    let Some(_cuda) = cuda_or_skip() else { return };
+    if unsafe { ffi::tomoxide_cuda_device_count() } < 2 {
+        eprintln!("skipping: needs two GPUs");
+        return;
+    }
+    let csz = std::mem::size_of::<tomoxide::Complex32>();
+    let alloc = |bytes: usize| {
+        let p = unsafe { ffi::tomoxide_cuda_malloc(bytes) };
+        assert!(!p.is_null(), "cudaMalloc of {bytes} bytes");
+        assert_eq!(unsafe { ffi::tomoxide_cuda_memset(p, 0, bytes) }, 0);
+        p as usize
+    };
+    let barrier = std::sync::Barrier::new(2);
+    let (waited, took) = std::thread::scope(|s| {
+        let busy = s.spawn(|| {
+            assert_eq!(unsafe { ffi::tomoxide_cuda_set_device(0) }, 0);
+            let (len, batch) = (4099usize, 2048usize);
+            let p = alloc(len * batch * csz) as *mut std::ffi::c_void;
+            assert_eq!(unsafe { ffi::tomoxide_fft_1d(p, len, batch, 0) }, 0);
+            for _ in 0..128 {
+                assert_eq!(unsafe { ffi::tomoxide_fft_1d_async(p, len, batch, 0) }, 0);
+            }
+            barrier.wait();
+            let t = Instant::now();
+            plan();
+            let waited = t.elapsed();
+            unsafe { ffi::tomoxide_cuda_free(p) };
+            waited
+        });
+        let idle = s.spawn(|| {
+            assert_eq!(unsafe { ffi::tomoxide_cuda_set_device(1) }, 0);
+            let p = alloc(4096 * 16 * csz) as *mut std::ffi::c_void;
+            assert_eq!(unsafe { ffi::tomoxide_fft_1d(p, 4096, 16, 0) }, 0); // cuFFT warm
+            barrier.wait();
+            std::thread::sleep(Duration::from_millis(20));
+            let t = Instant::now();
+            assert_eq!(unsafe { ffi::tomoxide_fft_1d(p, 4093, 16, 0) }, 0); // new shape
+            let took = t.elapsed();
+            unsafe { ffi::tomoxide_cuda_free(p) };
+            took
+        });
+        (busy.join().unwrap(), idle.join().unwrap())
+    });
+    eprintln!("{what} on the busy GPU took {waited:?}; idle GPU planned in {took:?}");
+    assert!(
+        took * 4 < waited,
+        "the idle GPU's planning waited for {what}: {took:?} of {waited:?}"
+    );
+}
+
+#[test]
+fn cuda_fft_planning_waits_for_no_other_device() {
+    use tomoxide::cuda::ffi;
+    planning_on_a_busy_gpu_leaves_another_free("a new transform shape", || {
+        let bytes = 4097 * 16 * std::mem::size_of::<tomoxide::Complex32>();
+        let p = unsafe { ffi::tomoxide_cuda_malloc(bytes) };
+        assert!(!p.is_null());
+        assert_eq!(unsafe { ffi::tomoxide_fft_1d(p, 4097, 16, 0) }, 0);
+        unsafe { ffi::tomoxide_cuda_free(p) };
+    });
+}
+
+#[test]
+fn cuda_filter_planning_waits_for_no_other_device() {
+    use tomoxide::cuda::ffi;
+    planning_on_a_busy_gpu_leaves_another_free("an FBP filter's plans", || {
+        let h = unsafe { ffi::tomoxide_filter_new(180, 4, 1024) };
+        assert!(!h.is_null(), "tomoxide_filter_new");
+        unsafe { ffi::tomoxide_filter_free(h) };
+    });
+}
+
 fn sino(n: usize, nang: usize, nz: usize, cpu: &CpuBackend) -> (Tomo<f32>, Geometry, Array2<f32>) {
     let phantom = sim::shepp2d(n).unwrap();
     let mut stack = Array3::<f32>::zeros((nz, n, n));
