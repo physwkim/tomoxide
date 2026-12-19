@@ -20,6 +20,14 @@ Analytic: `fbp` `gridrec` `fourierrec` `lprec` `linerec`. Iterative: `art`
 `bart` `sirt` `mlem` `osem` `ospml` `pml` `tv` `grad` `tikh` `cgls`. The CUDA
 backend adds multi-GPU, fp16 and laminography; wgpu runs a portable subset.
 
+## Paper
+
+tomoxide and [Tomo-Pal](https://github.com/physwkim/Tomo-Pal) are described
+in a manuscript submitted to the *Journal of Synchrotron Radiation*: Sugeun
+Jo, Sangwoo Kim, Minho Kim, Yunseo Lee, Won Bae Kim and Jun Lim, "Tomo-Pal and
+tomoxide: tomography, laminography and three-dimensional spectroscopic imaging
+software with gradient-ascent wobble correction".
+
 ## Install
 
 ```sh
