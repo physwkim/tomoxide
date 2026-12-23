@@ -181,51 +181,38 @@ impl Geometry {
 
 /// Each projection's share of the angular integral an analytic
 /// reconstruction sums, the even share `period / n` being 1: half the angle
-/// to each neighbour, the turn closing at π in a parallel-beam half turn
-/// (θ + π is the same ray reversed) and at 2π otherwise. Even shares are
-/// right only for evenly spaced angles: angles stretched or shrunk leave
-/// the seam between the last frame and the first wider or narrower than
-/// the steps. A gap over four median steps is a wedge no frame sampled, not
-/// a step, and counts as one median step. `None` when every share is within
-/// 1e-3 of 1, as evenly spaced f32 angles are (their shares miss 1 by
+/// to each neighbour on the circle the angles close. That is the full turn,
+/// except for a parallel-beam scan that leaves a wedge of it: θ + π is the
+/// same ray reversed, so its angles close at π, and frames past a half turn
+/// share their rays with the first ones. (A parallel-beam scan that closes the
+/// full turn is right either way where both sides of the axis are on the
+/// detector; where one is not, each ray was seen once and only 2π is.)
+/// Even shares are right only for evenly spaced angles: angles stretched or
+/// shrunk leave the seam between the last frame and the first wider or
+/// narrower than the steps. A gap over four median steps is a wedge no frame
+/// sampled, not a step, and counts as one median step. `None` when every share
+/// is within 1e-3 of 1, as evenly spaced f32 angles are (their shares miss 1 by
 /// ~1e-5): those are reconstructed exactly as before.
 pub fn angle_weights(a: &[f32], beam: Beam) -> Option<Vec<f32>> {
+    const PI: f64 = std::f64::consts::PI;
     let n = a.len();
     if n < 3 || a.iter().any(|t| !t.is_finite()) {
         return None;
     }
-    let lo = f64::from(a.iter().copied().fold(f32::INFINITY, f32::min));
-    let hi = f64::from(a.iter().copied().fold(f32::NEG_INFINITY, f32::max));
-    let step = (hi - lo) / (n - 1) as f64;
-    let pi = std::f64::consts::PI;
-    let period = if beam == Beam::Parallel && hi - lo < pi + step / 2.0 {
-        pi
-    } else {
-        2.0 * pi
-    };
-    let x: Vec<f64> = a
-        .iter()
-        .map(|&t| (f64::from(t) - lo).rem_euclid(period))
-        .collect();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| x[i].total_cmp(&x[j]));
-    // gap[j]: from the j-th angle in order to the next, the last wrapping.
-    let gap: Vec<f64> = (0..n)
-        .map(|j| {
-            let next = if j + 1 < n {
-                x[order[j + 1]]
-            } else {
-                x[order[0]] + period
-            };
-            next - x[order[j]]
-        })
-        .collect();
-    let mut sorted = gap.clone();
+    let full = AngleGaps::on_circle(a, 2.0 * PI);
+    let mut sorted = full.gap.clone();
     sorted.sort_by(f64::total_cmp);
-    let median = sorted[n / 2];
+    // Folded frames fall between one another: the step is the full turn's.
+    let (median, widest) = (sorted[n / 2], sorted[n - 1]);
     if median <= 0.0 {
         return None;
     }
+    let closes_full_turn = widest <= 4.0 * median && widest < PI;
+    let AngleGaps { order, gap } = if beam == Beam::Parallel && !closes_full_turn {
+        AngleGaps::on_circle(a, PI)
+    } else {
+        full
+    };
     let counted = |g: f64| if g > 4.0 * median { median } else { g };
     let mut share = vec![0.0f64; n];
     for j in 0..n {
@@ -234,6 +221,37 @@ pub fn angle_weights(a: &[f32], beam: Beam) -> Option<Vec<f32>> {
     let mean = share.iter().sum::<f64>() / n as f64;
     let w: Vec<f32> = share.iter().map(|s| (s / mean) as f32).collect();
     w.iter().any(|w| (w - 1.0).abs() > 1e-3).then_some(w)
+}
+
+/// Angles in their order round a circle, and `gap[j]` from the `j`-th in that
+/// order to the next, the last to the first.
+struct AngleGaps {
+    order: Vec<usize>,
+    gap: Vec<f64>,
+}
+
+impl AngleGaps {
+    fn on_circle(a: &[f32], period: f64) -> Self {
+        let n = a.len();
+        let lo = f64::from(a.iter().copied().fold(f32::INFINITY, f32::min));
+        let x: Vec<f64> = a
+            .iter()
+            .map(|&t| (f64::from(t) - lo).rem_euclid(period))
+            .collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&i, &j| x[i].total_cmp(&x[j]));
+        let gap = (0..n)
+            .map(|j| {
+                let next = if j + 1 < n {
+                    x[order[j + 1]]
+                } else {
+                    x[order[0]] + period
+                };
+                next - x[order[j]]
+            })
+            .collect();
+        AngleGaps { order, gap }
+    }
 }
 
 /// From [`Geometry::valid_fov`]: the disk about the rotation axis — the
@@ -379,5 +397,37 @@ mod tests {
         let inner = (n + 1) as f32 / n as f32;
         assert!((w[1] - inner).abs() < 1e-4 && (w[n - 1] - inner).abs() < 1e-4);
         assert!((w[0] - inner / 2.0).abs() < 1e-4 && (w[n] - inner / 2.0).abs() < 1e-4);
+    }
+
+    /// 211 steps of 1° cover 0..31° twice, once from each side: those
+    /// frames share their ray with the reversed one, the rest have it alone.
+    #[test]
+    fn a_parallel_scan_past_a_half_turn_shares_the_rays_it_saw_twice() {
+        let theta: Vec<f32> = (0..211).map(|k| (k as f32).to_radians()).collect();
+        let w = turn(Beam::Parallel, theta.clone()).angle_weights().unwrap();
+        let single = 211.0 / 180.0;
+        for (k, &w) in w.iter().enumerate() {
+            let shared = k <= 30 || k >= 180;
+            let want = if shared { single / 2.0 } else { single };
+            assert!((w - want).abs() < 1e-3, "{k}: {w} against {want}");
+        }
+        assert!((w.iter().sum::<f32>() - 211.0).abs() < 1e-2);
+        // θ and θ + π are different rays of a tilted turn.
+        assert_eq!(turn(Beam::laminography(20.0), theta).angle_weights(), None);
+    }
+
+    /// The reversed frames half a step off, and 0.01 of one: the frames fall
+    /// between or almost on each other, and share alike.
+    #[test]
+    fn reversed_frames_share_alike_wherever_they_fall_between_the_others() {
+        for off in [0.5f32, 0.01] {
+            let step = 180.0 / (90.0 - off);
+            let theta: Vec<f32> = (0..135).map(|k| (k as f32 * step).to_radians()).collect();
+            let w = turn(Beam::Parallel, theta).angle_weights().unwrap();
+            for k in 1..44 {
+                assert!((w[k] / w[60] - 0.5).abs() < 1e-3, "{off} {k}: {}", w[k]);
+                assert!((w[k + 90] / w[60] - 0.5).abs() < 1e-3, "{off} {k}");
+            }
+        }
     }
 }
