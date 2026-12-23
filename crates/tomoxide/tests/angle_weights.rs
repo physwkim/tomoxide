@@ -88,6 +88,55 @@ fn a_frame_taken_twice_leaves_every_parallel_reconstruction_as_it_was() {
     }
 }
 
+/// Angles from 0 up to `span` degrees, 2° apart; `slow` stretches the steps of
+/// the middle fifth by 1.4, as a camera that slows mid-scan does.
+fn sweep(span: f64, slow: bool) -> Vec<f32> {
+    let (mut t, mut theta) = (0.0f64, Vec::new());
+    while t < span - 1e-6 {
+        theta.push(t.to_radians() as f32);
+        let middle = (0.4..0.6).contains(&(t / span));
+        t += if slow && middle { 2.8 } else { 2.0 };
+    }
+    theta
+}
+
+/// Weighed evenly, the rays a scan past a half turn saw twice would count
+/// twice: at 200° the volume would miss the phantom by 1.3 times as much as at 180°.
+#[test]
+fn a_scan_past_a_half_turn_is_as_near_the_phantom_as_a_half_turn() {
+    let phantom = sim::shepp2d(N).unwrap();
+    let params = ReconParams {
+        num_gridx: Some(N),
+        filter_name: FilterName::Ramp,
+        ..Default::default()
+    };
+    let cpu = CpuBackend::new();
+    for alg in [
+        Algorithm::Fbp,
+        Algorithm::Linerec,
+        Algorithm::Fourierrec,
+        Algorithm::Gridrec,
+    ] {
+        let miss = |span: f64, slow: bool| {
+            let theta = sweep(span, slow);
+            let sino = shepp_sino(&theta, 1);
+            let g = Geometry::parallel(Angles(theta), N, 1, 1.0);
+            let v = recon::recon(&sino, &g, alg, &params, &cpu).unwrap();
+            rel(v.array.as_slice().unwrap(), phantom.as_slice().unwrap())
+        };
+        let half = miss(180.0, false);
+        for slow in [false, true] {
+            for span in [180.0, 182.0, 200.0, 211.0, 270.0, 330.0, 360.0] {
+                let e = miss(span, slow);
+                assert!(
+                    e < 1.02 * half,
+                    "{alg:?} over {span}, slowed {slow}: {e:.4} against {half:.4}"
+                );
+            }
+        }
+    }
+}
+
 /// The CPU USFFT laminography's amplitude is not a quadrature's (it sums the
 /// frames over √nproj, not nproj), so the two volumes are compared up to a
 /// scale.
