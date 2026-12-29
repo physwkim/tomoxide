@@ -7,3 +7,9 @@ cuda = { max-threads = 24 }
 [[profile.default.overrides]]
 filter = 'binary(/^cuda_/) | test(/cuda/)'
 test-group = 'cuda'
+
+# These compare milliseconds on one GPU with milliseconds on the other, so
+# another test on either GPU fails them.
+[[profile.default.overrides]]
+filter = 'test(/planning_waits_for_no_other_device$/)'
+threads-required = 'num-test-threads'
