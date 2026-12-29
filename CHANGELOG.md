@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **A parallel-beam scan past a half turn that stops short of the full one no
+  longer counts twice the rays it saw from both sides.** `geometry::angle_weights` closed
+  such a scan's angles at 2π and weighed every frame alike; they now close at
+  π, where θ and θ + π are one ray. A full turn, laminography and cone are as
+  before. A partial turn with the axis near the detector's edge sees the far
+  side from one direction only: stitch a full turn with
+  `prep::morph::sino_360_to_180` for that.
+
 ## [0.17.0] - 2026-12-17
 
 ### Added

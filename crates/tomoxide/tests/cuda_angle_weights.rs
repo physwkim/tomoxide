@@ -137,6 +137,39 @@ fn a_frame_taken_twice_leaves_every_cuda_parallel_reconstruction_as_it_was() {
     }
 }
 
+/// Against the CPU's volume at 180°, fbp and linerec are ~1e-6 apart and
+/// fourierrec, gridded differently, ~4e-2: a longer scan adds nothing.
+#[test]
+fn cuda_weighs_a_scan_past_a_half_turn_as_the_cpu_does() {
+    let Some(cuda) = cuda() else { return };
+    let params = ReconParams {
+        num_gridx: Some(N),
+        filter_name: FilterName::Ramp,
+        ..Default::default()
+    };
+    for alg in [Algorithm::Fbp, Algorithm::Linerec, Algorithm::Fourierrec] {
+        let apart = |span: f32| {
+            let theta = Angles::uniform((span / 2.0) as usize, 0.0, span.to_radians()).0;
+            let sino = shepp_sino(&theta);
+            let g = geometry(theta, Beam::Parallel);
+            let on_cpu = recon::recon(&sino, &g, alg, &params, &CpuBackend::new()).unwrap();
+            let on_cuda = recon::recon(&sino, &g, alg, &params, &cuda).unwrap();
+            rel(
+                on_cuda.array.as_slice().unwrap(),
+                on_cpu.array.as_slice().unwrap(),
+            )
+        };
+        let half = apart(180.0);
+        for span in [181.0, 200.0, 211.0, 270.0, 360.0] {
+            let e = apart(span);
+            assert!(
+                e < 1.1 * half + 1e-6,
+                "{alg:?} over {span}: CUDA {e:.2e} from the CPU, {half:.2e} at 180"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_frame_taken_twice_leaves_every_cuda_laminography_reconstruction_as_it_was() {
     let Some(cuda) = cuda() else { return };
