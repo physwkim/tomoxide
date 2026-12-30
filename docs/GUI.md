@@ -320,31 +320,30 @@ white-line / edge-shift method is standard XANES analysis. No third-party IP.
 ### 3.1 In the repository, outside the workspace
 
 rsplot is `edition = "2024"`, `rust-version = "1.95"`; the tomoxide workspace
-is `edition = "2021"` with a declared MSRV of `1.89` (`rust-toolchain.toml`
+is `edition = "2021"` with a declared MSRV of `1.101` (`rust-toolchain.toml`
 pins `stable`, so day-to-day builds are on a current toolchain — the MSRV is
 a compatibility promise, not the dev toolchain).
 
-If `tomoxide-gui` were a workspace **member**, rsplot would enter the
-workspace dependency graph, and cargo parses every member and path-dependency
-manifest on *every* command — an `edition = "2024"` manifest is rejected by
-cargo < 1.85, so the repository's effective MSRV would silently become 1.95
-for all commands. `default-members` does not help; manifests are parsed at
-workspace load regardless of build selection.
+The crate was kept out of the workspace while the workspace MSRV was below
+rsplot's 1.95: as a **member**, its manifest is parsed on every cargo command,
+and an `edition = "2024"` manifest is rejected by cargo < 1.85. At MSRV 1.101
+that no longer applies; it stays out so the library's lock and `--workspace`
+builds carry none of the GUI's dependencies.
 
 **Decision: keep the crate in the repo but exclude it from the workspace.**
 
 - Root `Cargo.toml`: `exclude = ["crates/tomoxide-gui"]`.
 - `crates/tomoxide-gui/Cargo.toml`: its own empty `[workspace]`,
-  `edition = "2024"`, `rust-version = "1.95"`, its own committed
+  `edition = "2024"`, `rust-version = "1.101"`, its own committed
   `Cargo.lock`.
-- `cargo build --workspace` at the root still parses and builds on a 1.89
-  toolchain (the MSRV guarantee stays CI-checkable). The GUI builds with
+- `cargo build --workspace` at the root builds none of the GUI. The GUI builds with
   `cargo build --manifest-path crates/tomoxide-gui/Cargo.toml` (alias in a
   justfile/Makefile; separate CI job on stable).
 - Accepted costs: a second lockfile, no `workspace.dependencies`
   inheritance, no `-p tomoxide-gui` from the root.
-- **Convergence plan**: when the workspace MSRV is raised to ≥ 1.95, fold
-  the crate into the workspace and delete the exclusion.
+- **Convergence plan**: the workspace MSRV is above 1.95 now, so the crate
+  can be folded into the workspace and the exclusion deleted; that merges the
+  two locks.
 
 ### 3.2 Dependencies
 

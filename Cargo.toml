@@ -14,17 +14,14 @@ members = [
     "crates/tomoxide-cli",
 ]
 # The GUI lives in the repo but OUTSIDE this workspace (own [workspace], own
-# lock): it depends on rsplot (edition 2024, rust 1.95), and cargo parses every
-# member manifest on every command — as a member it would silently raise the
-# whole repo's effective MSRV from 1.89 to 1.95 (`default-members` does not
-# avoid the parse). Fold it in when the workspace MSRV reaches 1.95+.
-# See docs/GUI.md §3.1.
+# lock), so this lock and `--workspace` builds carry none of its dependencies
+# (eframe, rsplot's wgpu). See docs/GUI.md §3.1.
 exclude = ["crates/tomoxide-gui"]
 
 [workspace.package]
 version = "0.17.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.101"
 license = "BSD-3-Clause"
 repository = "https://github.com/physwkim/tomoxide"
 authors = ["tomoxide contributors"]
@@ -44,11 +41,9 @@ tomoxide = { path = "crates/tomoxide", version = "0.17.0" }
 xraylib = "0.1"
 
 # --- computer vision (SIFT center finding; optional, `sift-center` feature).
-# Pure-Rust Lowe SIFT — no system OpenCV or clang. Its rust-version is 1.92,
-# above the workspace MSRV 1.89: the dep is optional and resolver = "2" does
-# not enforce rust-version, so only builds that ENABLE `sift-center` need the
-# newer toolchain. `default-features = false` drops its `image`-crate
-# conversion helpers (tomoxide builds `GrayImage` buffers directly). ---
+# Pure-Rust Lowe SIFT — no system OpenCV or clang. `default-features = false`
+# drops its `image`-crate conversion helpers (tomoxide builds `GrayImage`
+# buffers directly). ---
 lowe-sift = { version = "0.2.1", default-features = false }
 # Lens-distortion correction (a port of discorpy), only with `distortion`. Its
 # `io` feature reads discorpy's coefficient files.
