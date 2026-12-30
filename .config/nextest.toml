@@ -13,3 +13,8 @@ test-group = 'cuda'
 [[profile.default.overrides]]
 filter = 'test(/planning_waits_for_no_other_device$/)'
 threads-required = 'num-test-threads'
+
+# Takes nearly all of a GPU's free memory, so another test there runs out.
+[[profile.default.overrides]]
+filter = 'test(=cuda_fft_async_does_not_retry_a_refused_plan)'
+threads-required = 'num-test-threads'

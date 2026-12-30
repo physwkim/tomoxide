@@ -155,6 +155,74 @@ fn cuda_fft_async_returns_before_queued_work_runs() {
     );
 }
 
+/// `cufftEstimateMany` is approximate, so cuFFT can refuse a plan the split let
+/// through; the batch is then halved until a plan is made. A call that retried
+/// the refused plan would drain the device first, so an async transform of
+/// that shape would wait for all the work queued before it.
+#[test]
+fn cuda_fft_async_does_not_retry_a_refused_plan() {
+    use tomoxide::cuda::ffi;
+    let Some(_cuda) = cuda_or_skip() else { return };
+    let (len, batch, calls) = (4099usize, 2048usize, 32);
+    // The whole batch's estimated scratch: the smallest cap, in MiB, that
+    // leaves it unsplit.
+    let unsplit_at = |mb: usize| {
+        std::env::set_var("TOMOXIDE_CUFFT_MAX_WORK_MB", mb.to_string());
+        let sub = unsafe { ffi::tomoxide_fft_plan_split(1, len as i32, 0, batch as i32, 0) };
+        sub == batch as i32
+    };
+    let (mut lo, mut hi) = (1usize, 512usize);
+    assert!(
+        unsplit_at(hi),
+        "the batch must run unsplit under the default cap"
+    );
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if unsplit_at(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    std::env::remove_var("TOMOXIDE_CUFFT_MAX_WORK_MB");
+    let work = hi << 20;
+
+    let alloc = |bytes: usize| {
+        let p = unsafe { ffi::tomoxide_cuda_malloc(bytes) };
+        assert!(!p.is_null(), "cudaMalloc of {bytes} bytes");
+        p
+    };
+    let bytes = len * batch * std::mem::size_of::<tomoxide::Complex32>();
+    let p = alloc(bytes);
+    assert_eq!(unsafe { ffi::tomoxide_cuda_memset(p, 0, bytes) }, 0);
+    // Leave room for half the batch's scratch but not the whole batch's.
+    let (mut free, mut total) = (0usize, 0usize);
+    assert_eq!(
+        unsafe { ffi::tomoxide_cuda_mem_info(&mut free, &mut total) },
+        0
+    );
+    let taken = alloc(free - work * 3 / 4);
+    assert_eq!(unsafe { ffi::tomoxide_fft_1d(p, len, batch, 0) }, 0);
+
+    let t0 = std::time::Instant::now();
+    for _ in 0..calls {
+        assert_eq!(unsafe { ffi::tomoxide_fft_1d_async(p, len, batch, 0) }, 0);
+    }
+    let enqueue = t0.elapsed();
+    assert_eq!(unsafe { ffi::tomoxide_cuda_sync() }, 0);
+    let run = t0.elapsed();
+    unsafe {
+        ffi::tomoxide_cuda_free(taken);
+        ffi::tomoxide_cuda_free(p);
+    }
+
+    eprintln!("scratch {hi} MiB; {calls} async fft_1d: enqueue {enqueue:?}, run {run:?}");
+    assert!(
+        enqueue * 4 < run,
+        "async calls retried the refused plan: enqueue {enqueue:?} of {run:?}"
+    );
+}
+
 /// cuFFT's planning calls (plan creation, size estimate, destruction) wait for
 /// all of their device's queued work while holding a lock every such call in the
 /// process takes, so planning behind a long queue on one GPU used to stall the

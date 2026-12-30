@@ -217,16 +217,17 @@ DeviceCache& device_cache() {
 }
 
 // `split_batch` for a transform, estimated once per shape and cap on this
-// thread's device rather than on every call.
-int cached_split(const PlanKey& key) {
+// thread's device rather than on every call. `exec_batched` lowers the entry's
+// `sub` when cuFFT refuses a plan the estimate allowed, so later calls start
+// from the size that was made instead of failing the same plan again.
+Split& cached_split(const PlanKey& key) {
   const size_t cap = max_plan_work_bytes();
   DeviceCache& c = device_cache();
   auto it = c.splits.find(key);
-  if (it != c.splits.end() && it->second.cap == cap) return it->second.sub;
+  if (it != c.splits.end() && it->second.cap == cap) return it->second;
   drain_before_planning();
   const int sub = split_batch(key, key.batch, cap);
-  c.splits[key] = Split{cap, sub};
-  return sub;
+  return c.splits[key] = Split{cap, sub};
 }
 
 // Grow `c`'s shared work area to `need` bytes and re-point every plan of it at
@@ -295,7 +296,8 @@ int get_plan(const PlanKey& key, cufftHandle* out) {
 // type). Returns 0, -1 if a plan cannot be made, -2 if a transform fails.
 int exec_batched(PlanKey key, void* data, int batch, int inverse) {
   const size_t item_bytes = describe(key).item_bytes;
-  int sub = cached_split(key);
+  Split& split = cached_split(key);
+  int sub = split.sub;
   for (int off = 0; off < batch;) {
     const int b = sub < batch - off ? sub : batch - off;
     key.batch = b;
@@ -310,6 +312,7 @@ int exec_batched(PlanKey key, void* data, int batch, int inverse) {
       }
       return -1;
     }
+    split.sub = sub;
     char* p = (char*) data + (size_t) off * item_bytes;
     cufftResult r;
     if (key.type == 1) {
