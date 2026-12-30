@@ -1,14 +1,13 @@
 # tomoxide-gui — desktop GUI for tomoxide, built on rsplot (egui + wgpu).
 #
-# NOT a member of the repo workspace (root Cargo.toml `exclude`): rsplot is
-# edition-2024 / rust 1.95 while the library workspace holds MSRV 1.89, and a
-# workspace member's manifest is parsed by every cargo invocation. Own
-# [workspace] + own Cargo.lock; build from this directory. See docs/GUI.md §3.1.
+# NOT a member of the repo workspace (root Cargo.toml `exclude`): own
+# [workspace] + own Cargo.lock, so the library's lock carries none of its
+# dependencies; build from this directory. See docs/GUI.md §3.1.
 [package]
 name = "tomoxide-gui"
 version = "0.17.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.101"
 license = "BSD-3-Clause"
 repository = "https://github.com/physwkim/tomoxide"
 description = "tomoxide desktop GUI (rsplot/egui)"

@@ -8,6 +8,10 @@ All notable changes to this project are documented here. The format is based on
 
 ### Changed
 
+- **The MSRV is Rust 1.101** (was 1.89; `tomoxide-gui`'s was 1.95).
+
+### Changed
+
 - **rust-hdf5 0.8.5 → 0.8.8.** Its fixes are to writes a full disk refuses
   and to writers killed mid-write; its `crash_safe` and `sync_ordered` are
   off by default. A CPU recon's h5 file is byte for byte the one 0.8.5
